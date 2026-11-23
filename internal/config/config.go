@@ -1,0 +1,697 @@
+package config
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type RemoteControlWatchdogConfig struct {
+	Enabled            *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	UnitName           string `yaml:"unit_name,omitempty" json:"unit_name,omitempty"`
+	CheckIntervalSec   int    `yaml:"check_interval_sec,omitempty" json:"check_interval_sec,omitempty"`
+	StaleDisconnectSec int    `yaml:"stale_disconnect_sec,omitempty" json:"stale_disconnect_sec,omitempty"`
+	PostWakeGraceSec   int    `yaml:"post_wake_grace_sec,omitempty" json:"post_wake_grace_sec,omitempty"`
+	RestartCooldownSec int    `yaml:"restart_cooldown_sec,omitempty" json:"restart_cooldown_sec,omitempty"`
+	ProbeAddr          string `yaml:"probe_addr,omitempty" json:"probe_addr,omitempty"`
+	AllowPeerRestart   *bool  `yaml:"allow_peer_restart,omitempty" json:"allow_peer_restart,omitempty"`
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func DefaultRemoteControlWatchdogConfig() RemoteControlWatchdogConfig {
+	return RemoteControlWatchdogConfig{
+		Enabled:            boolPtr(true),
+		UnitName:           "antigravity-cli-daemon.service",
+		CheckIntervalSec:   15,
+		StaleDisconnectSec: 60,
+		PostWakeGraceSec:   20,
+		RestartCooldownSec: 30,
+		ProbeAddr:          "jetski-webchannel.googleapis.com:443",
+		AllowPeerRestart:   boolPtr(true),
+	}
+}
+
+func (c RemoteControlWatchdogConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+func (c RemoteControlWatchdogConfig) PeerRestartAllowed() bool {
+	if c.AllowPeerRestart == nil {
+		return true
+	}
+	return *c.AllowPeerRestart
+}
+
+func (c RemoteControlWatchdogConfig) Normalized() (RemoteControlWatchdogConfig, error) {
+	out := c
+	if out.Enabled == nil {
+		out.Enabled = boolPtr(true)
+	}
+	if out.AllowPeerRestart == nil {
+		out.AllowPeerRestart = boolPtr(true)
+	}
+	out.UnitName = strings.TrimSpace(out.UnitName)
+	if out.UnitName == "" {
+		out.UnitName = "antigravity-cli-daemon.service"
+	}
+	if strings.HasPrefix(out.UnitName, "-") || len(out.UnitName) > 128 {
+		return out, fmt.Errorf("invalid remote_control_watchdog.unit_name %q", out.UnitName)
+	}
+	for i := 0; i < len(out.UnitName); i++ {
+		ch := out.UnitName[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '@' || ch == '-'
+		if !ok {
+			return out, fmt.Errorf("invalid remote_control_watchdog.unit_name %q: disallowed character %q", out.UnitName, ch)
+		}
+	}
+	if out.CheckIntervalSec <= 0 {
+		out.CheckIntervalSec = 15
+	} else if out.CheckIntervalSec < 5 {
+		out.CheckIntervalSec = 5
+	}
+	if out.StaleDisconnectSec <= 0 {
+		out.StaleDisconnectSec = 60
+	}
+	if out.PostWakeGraceSec <= 0 {
+		out.PostWakeGraceSec = 20
+	}
+	if out.RestartCooldownSec <= 0 {
+		out.RestartCooldownSec = 30
+	}
+	out.ProbeAddr = strings.TrimSpace(out.ProbeAddr)
+	if out.ProbeAddr == "" {
+		out.ProbeAddr = "jetski-webchannel.googleapis.com:443"
+	}
+	return out, nil
+}
+
+type NodeConfig struct {
+	NodeID                string                      `yaml:"node_id" json:"node_id"`
+	Role                  string                      `yaml:"role" json:"role"`
+	Listen                string                      `yaml:"listen" json:"listen"`
+	PeerListen            string                      `yaml:"peer_listen" json:"peer_listen"`
+	StateDB               string                      `yaml:"state_db" json:"state_db"`
+	RuntimeDir            string                      `yaml:"runtime_dir" json:"runtime_dir"`
+	AgyBin                string                      `yaml:"agy_bin" json:"agy_bin"`
+	AgySummariesDB        string                      `yaml:"agy_summaries_db" json:"agy_summaries_db"`
+	WorkerBackend         string                      `yaml:"worker_backend,omitempty" json:"worker_backend,omitempty"`
+	ACPIdleTTLSec         int                         `yaml:"acp_idle_ttl_sec,omitempty" json:"acp_idle_ttl_sec,omitempty"`
+	ACPMaxWarmSessions    int                         `yaml:"acp_max_warm_sessions,omitempty" json:"acp_max_warm_sessions,omitempty"`
+	DefaultModel          string                      `yaml:"default_model,omitempty" json:"default_model,omitempty"`
+	FallbackModels        []string                    `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
+	AllowPeerRelay        bool                        `yaml:"allow_peer_relay,omitempty" json:"allow_peer_relay,omitempty"`
+	MaxHops               int                         `yaml:"max_hops" json:"max_hops"`
+	DefaultTimeoutSec     int                         `yaml:"default_timeout_sec" json:"default_timeout_sec"`
+	AllowedPaths          []string                    `yaml:"allowed_paths" json:"allowed_paths"`
+	DeniedPaths           []string                    `yaml:"denied_paths" json:"denied_paths"`
+	ApprovalRequired      []string                    `yaml:"approval_required" json:"approval_required"`
+	RemoteControlWatchdog RemoteControlWatchdogConfig `yaml:"remote_control_watchdog,omitempty" json:"remote_control_watchdog,omitempty"`
+}
+
+type CapabilityDef struct {
+	Name             string `yaml:"name" json:"name"`
+	Description      string `yaml:"description" json:"description"`
+	Handler          string `yaml:"handler" json:"handler"` // native, agy, approval_only
+	Mode             string `yaml:"mode,omitempty" json:"mode,omitempty"`
+	RequiresApproval bool   `yaml:"requires_approval" json:"requires_approval"`
+	ReadOnly         bool   `yaml:"read_only" json:"read_only"`
+	LocalOnly        bool   `yaml:"local_only,omitempty" json:"local_only,omitempty"`
+	ProbeBin         string `yaml:"probe_bin,omitempty" json:"probe_bin,omitempty"`
+	ProbePath        string `yaml:"probe_path,omitempty" json:"probe_path,omitempty"`
+	Enabled          bool   `yaml:"enabled" json:"enabled"`
+}
+
+type CapabilitiesConfig struct {
+	Capabilities []CapabilityDef `yaml:"capabilities" json:"capabilities"`
+}
+
+type PeerDef struct {
+	NodeID              string   `yaml:"node_id" json:"node_id"`
+	PrimaryURL          string   `yaml:"primary_url" json:"primary_url"`
+	FallbackURL         string   `yaml:"fallback_url" json:"fallback_url"`
+	Enabled             bool     `yaml:"enabled" json:"enabled"`
+	AllowRelay          bool     `yaml:"allow_relay,omitempty" json:"allow_relay,omitempty"`
+	AllowLocalOnly      bool     `yaml:"allow_local_only,omitempty" json:"allow_local_only,omitempty"`
+	AllowedCapabilities []string `yaml:"allowed_capabilities,omitempty" json:"allowed_capabilities,omitempty"`
+	AllowedPaths        []string `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
+	Capabilities        []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
+}
+
+const EnvWorkerIsolated = "ORCH_WORKER_ISOLATED"
+
+// IsIsolatedWorker returns true when the current process runs inside an orchd-spawned worker environment.
+func IsIsolatedWorker() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(EnvWorkerIsolated)))
+	return v != "" && v != "0" && v != "false"
+}
+
+// CheckNotIsolatedWorker rejects sensitive orchd client subcommands inside isolated worker processes.
+func CheckNotIsolatedWorker(subcommand string) error {
+	if IsIsolatedWorker() {
+		return fmt.Errorf("refusing to run orchd %s inside an isolated worker process (%s is set)", subcommand, EnvWorkerIsolated)
+	}
+	return nil
+}
+
+type PeersConfig struct {
+	Peers []PeerDef `yaml:"peers" json:"peers"`
+}
+
+type Bundle struct {
+	ConfigDir    string
+	SecretsDir   string
+	LocalToken   string
+	Node         NodeConfig
+	Capabilities CapabilitiesConfig
+	Peers        PeersConfig
+}
+
+func DefaultConfigDir() string {
+	if v := os.Getenv("ORCH_CONFIG_DIR"); v != "" {
+		return v
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "orch")
+}
+
+func ExpandPath(p string) string {
+	if p == "" {
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, p[2:])
+	}
+	return os.ExpandEnv(p)
+}
+
+// DefaultNodeID derives a sanitized lowercase node identifier from os.Hostname(),
+// falling back to "local" when unavailable.
+func DefaultNodeID() string {
+	host, err := os.Hostname()
+	if err != nil {
+		return "local"
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if idx := strings.IndexByte(host, '.'); idx > 0 {
+		host = host[:idx]
+	}
+	var b strings.Builder
+	for i := 0; i < len(host); i++ {
+		ch := host[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			b.WriteByte(ch)
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "local"
+	}
+	return out
+}
+
+func defaultHomeJoin(elems ...string) string {
+	home, _ := os.UserHomeDir()
+	if strings.TrimSpace(home) == "" {
+		return filepath.Join(append([]string{"~"}, elems...)...)
+	}
+	return filepath.Join(append([]string{home}, elems...)...)
+}
+
+func DefaultNodeConfig() NodeConfig {
+	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
+	if runtimeDir == "" {
+		runtimeDir = filepath.Join(os.TempDir(), fmt.Sprintf("orch-%d", os.Getuid()))
+	} else {
+		runtimeDir = filepath.Join(runtimeDir, "orch")
+	}
+	return NodeConfig{
+		NodeID:             DefaultNodeID(),
+		Role:               "orchestrator",
+		Listen:             "127.0.0.1:7420",
+		PeerListen:         "",
+		StateDB:            defaultHomeJoin(".local", "share", "orch", "state.db"),
+		RuntimeDir:         runtimeDir,
+		AgyBin:             defaultHomeJoin(".local", "bin", "agy"),
+		AgySummariesDB:     defaultHomeJoin(".gemini", "antigravity-cli", "conversation_summaries.db"),
+		WorkerBackend:      "acp",
+		ACPIdleTTLSec:      25,
+		ACPMaxWarmSessions: 8,
+		DefaultModel:       "",
+		FallbackModels: []string{
+			"gemini-4-carbon-medium",
+			"gemini-3.8-flash-medium",
+		},
+		MaxHops:           4,
+		DefaultTimeoutSec: 300,
+		AllowedPaths: []string{
+			defaultHomeJoin("git"),
+			defaultHomeJoin("src"),
+		},
+		DeniedPaths: []string{
+			defaultHomeJoin(".ssh"),
+			defaultHomeJoin(".gnupg"),
+			defaultHomeJoin(".gemini"),
+			defaultHomeJoin(".config", "orch", "secrets"),
+			"/etc",
+		},
+		ApprovalRequired: []string{
+			"filesystem.write",
+			"project.implement",
+			"antigravity.delegate",
+		},
+		RemoteControlWatchdog: DefaultRemoteControlWatchdogConfig(),
+	}
+}
+
+func DefaultCapabilitiesConfig() CapabilitiesConfig {
+	agyBin := defaultHomeJoin(".local", "bin", "agy")
+	return CapabilitiesConfig{
+		Capabilities: []CapabilityDef{
+			{
+				Name:        "filesystem.read",
+				Description: "Bounded read or directory listing within allowed_paths",
+				Handler:     "native",
+				ReadOnly:    true,
+				Enabled:     true,
+			},
+			{
+				Name:             "filesystem.write",
+				Description:      "Write a file within allowed_paths (requires approval)",
+				Handler:          "native",
+				RequiresApproval: true,
+				ReadOnly:         false,
+				Enabled:          true,
+			},
+			{
+				Name:        "git.status",
+				Description: "Run git status --short --branch in a workspace",
+				Handler:     "native",
+				ReadOnly:    true,
+				ProbeBin:    "git",
+				Enabled:     true,
+			},
+			{
+				Name:        "antigravity.session.list",
+				Description: "List Antigravity CLI sessions and active orchd workers",
+				Handler:     "native",
+				ReadOnly:    true,
+				LocalOnly:   true,
+				Enabled:     true,
+			},
+			{
+				Name:        "task.status",
+				Description: "Inspect status and recent events of an orchd task",
+				Handler:     "native",
+				ReadOnly:    true,
+				Enabled:     true,
+			},
+			{
+				Name:        "project.analyze",
+				Description: "Run supervised agy in plan/sandbox mode to analyze a workspace",
+				Handler:     "agy",
+				Mode:        "plan",
+				ReadOnly:    true,
+				ProbeBin:    agyBin,
+				Enabled:     true,
+			},
+			{
+				Name:             "project.implement",
+				Description:      "Run supervised agy in accept-edits/sandbox mode (requires approval)",
+				Handler:          "agy",
+				Mode:             "accept-edits",
+				RequiresApproval: true,
+				ReadOnly:         false,
+				ProbeBin:         agyBin,
+				Enabled:          true,
+			},
+			{
+				Name:             "antigravity.delegate",
+				Description:      "Delegate a prompt to a supervised agy worker (requires approval)",
+				Handler:          "agy",
+				Mode:             "plan",
+				RequiresApproval: true,
+				ReadOnly:         false,
+				ProbeBin:         agyBin,
+				Enabled:          true,
+			},
+			{
+				Name:             "remote_control.status",
+				Description:      "Inspect local Antigravity Remote Control daemon and watchdog health",
+				Handler:          "native",
+				RequiresApproval: false,
+				ReadOnly:         true,
+				LocalOnly:        false,
+				Enabled:          true,
+			},
+			{
+				Name:             "remote_control.restart",
+				Description:      "Restart local Antigravity Remote Control daemon (rate-limited, audited)",
+				Handler:          "native",
+				RequiresApproval: false,
+				ReadOnly:         false,
+				LocalOnly:        false,
+				Enabled:          true,
+			},
+		},
+	}
+}
+
+func Load(configDir string) (*Bundle, error) {
+	if configDir == "" {
+		configDir = DefaultConfigDir()
+	}
+	configDir = ExpandPath(configDir)
+	secretsDir := filepath.Join(configDir, "secrets")
+
+	node := DefaultNodeConfig()
+	if err := readYAMLIfExists(filepath.Join(configDir, "node.yaml"), &node); err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.StateDB = ExpandPath(node.StateDB)
+	node.RuntimeDir = ExpandPath(node.RuntimeDir)
+	node.AgyBin = ExpandPath(node.AgyBin)
+	node.AgySummariesDB = ExpandPath(node.AgySummariesDB)
+	for i := range node.AllowedPaths {
+		node.AllowedPaths[i] = ExpandPath(node.AllowedPaths[i])
+	}
+	for i := range node.DeniedPaths {
+		node.DeniedPaths[i] = ExpandPath(node.DeniedPaths[i])
+	}
+	if node.Listen == "" {
+		node.Listen = "127.0.0.1:7420"
+	}
+	if node.MaxHops <= 0 {
+		node.MaxHops = 4
+	}
+	if node.DefaultTimeoutSec <= 0 {
+		node.DefaultTimeoutSec = 300
+	}
+	backend, err := ValidateWorkerBackend(node.WorkerBackend)
+	if err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.WorkerBackend = backend
+	if node.ACPIdleTTLSec <= 0 {
+		node.ACPIdleTTLSec = 25
+	}
+	if node.ACPMaxWarmSessions <= 0 {
+		node.ACPMaxWarmSessions = 8
+	}
+	rcCfg, err := node.RemoteControlWatchdog.Normalized()
+	if err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.RemoteControlWatchdog = rcCfg
+
+	caps := DefaultCapabilitiesConfig()
+	capsPath := filepath.Join(configDir, "capabilities.yaml")
+	if _, err := os.Stat(capsPath); err == nil {
+		var loaded CapabilitiesConfig
+		if err := readYAMLIfExists(capsPath, &loaded); err != nil {
+			return nil, fmt.Errorf("load capabilities.yaml: %w", err)
+		}
+		caps = loaded
+	}
+
+	var peers PeersConfig
+	if err := readYAMLIfExists(filepath.Join(configDir, "peers.yaml"), &peers); err != nil {
+		return nil, fmt.Errorf("load peers.yaml: %w", err)
+	}
+
+	tok, err := EnsureLocalToken(secretsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Bundle{
+		ConfigDir:    configDir,
+		SecretsDir:   secretsDir,
+		LocalToken:   tok,
+		Node:         node,
+		Capabilities: caps,
+		Peers:        peers,
+	}, nil
+}
+
+// ValidateWorkerBackend normalizes and validates node.worker_backend.
+// Empty string defaults to "acp".
+func ValidateWorkerBackend(raw string) (string, error) {
+	b := strings.ToLower(strings.TrimSpace(raw))
+	if b == "" {
+		return "acp", nil
+	}
+	switch b {
+	case "acp", "print":
+		return b, nil
+	default:
+		return "", fmt.Errorf("invalid worker_backend %q: must be \"acp\" or \"print\"", raw)
+	}
+}
+
+func readYAMLIfExists(path string, out any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil
+	}
+	return yaml.Unmarshal(data, out)
+}
+
+func EnsureLocalToken(secretsDir string) (string, error) {
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		return "", fmt.Errorf("mkdir secrets dir: %w", err)
+	}
+	if err := os.Chmod(secretsDir, 0o700); err != nil {
+		return "", fmt.Errorf("chmod secrets dir: %w", err)
+	}
+	tokenPath := filepath.Join(secretsDir, "local.token")
+	if data, err := os.ReadFile(tokenPath); err == nil {
+		tok := strings.TrimSpace(string(data))
+		if len(tok) >= 32 {
+			return tok, nil
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("read local.token: %w", err)
+	}
+
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate token: %w", err)
+	}
+	tok := hex.EncodeToString(buf)
+	if err := os.WriteFile(tokenPath, []byte(tok+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("write local.token: %w", err)
+	}
+	return tok, nil
+}
+
+// InitCA initializes a private Ed25519 CA in secretsDir (if not already present)
+// and issues an initial loopback node certificate for nodeID.
+func InitCA(secretsDir, nodeID string) (map[string]string, error) {
+	if strings.TrimSpace(nodeID) == "" {
+		nodeID = DefaultNodeID()
+	}
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir secrets dir: %w", err)
+	}
+	caCertPath := filepath.Join(secretsDir, "ca.crt")
+	caKeyPath := filepath.Join(secretsDir, "ca.key")
+
+	if _, err := os.Stat(caCertPath); os.IsNotExist(err) {
+		caPub, caPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("generate ca key: %w", err)
+		}
+		serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+		caSerial, err := rand.Int(rand.Reader, serialLimit)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC()
+		caTmpl := &x509.Certificate{
+			SerialNumber: caSerial,
+			Subject: pkix.Name{
+				CommonName:   "agy-orch-ca",
+				Organization: []string{"agy-orch"},
+			},
+			NotBefore:             now.Add(-5 * time.Minute),
+			NotAfter:              now.AddDate(10, 0, 0),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caPub, caPriv)
+		if err != nil {
+			return nil, fmt.Errorf("create ca cert: %w", err)
+		}
+		caKeyPKCS8, err := x509.MarshalPKCS8PrivateKey(caPriv)
+		if err != nil {
+			return nil, err
+		}
+		if err := writePEM(caCertPath, "CERTIFICATE", caDER, 0o600); err != nil {
+			return nil, err
+		}
+		if err := writePEM(caKeyPath, "PRIVATE KEY", caKeyPKCS8, 0o600); err != nil {
+			return nil, err
+		}
+	}
+
+	nodeFiles, err := IssueNodeCert(secretsDir, secretsDir, nodeID, []string{"127.0.0.1"}, []string{nodeID, "localhost"})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		"ca_cert":   caCertPath,
+		"ca_key":    caKeyPath,
+		"node_cert": nodeFiles["node_cert"],
+		"node_key":  nodeFiles["node_key"],
+	}, nil
+}
+
+// IssueNodeCert issues an Ed25519 mTLS certificate (ServerAuth + ClientAuth) signed by ca.crt/ca.key
+// in secretsDir with explicit IP and DNS SANs, writing <nodeID>.crt and <nodeID>.key (0600) to outDir.
+func IssueNodeCert(secretsDir, outDir, nodeID string, ips []string, dnsNames []string) (map[string]string, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		return nil, fmt.Errorf("nodeID is required")
+	}
+	if outDir == "" {
+		outDir = secretsDir
+	}
+	if err := os.MkdirAll(outDir, 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir out dir: %w", err)
+	}
+	if err := os.Chmod(outDir, 0o700); err != nil {
+		return nil, fmt.Errorf("chmod out dir: %w", err)
+	}
+
+	caCertPEM, err := os.ReadFile(filepath.Join(secretsDir, "ca.crt"))
+	if err != nil {
+		return nil, fmt.Errorf("read ca.crt: %w", err)
+	}
+	caBlock, _ := pem.Decode(caCertPEM)
+	if caBlock == nil {
+		return nil, fmt.Errorf("invalid ca.crt PEM")
+	}
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse ca.crt: %w", err)
+	}
+
+	caKeyPEM, err := os.ReadFile(filepath.Join(secretsDir, "ca.key"))
+	if err != nil {
+		return nil, fmt.Errorf("read ca.key: %w", err)
+	}
+	keyBlock, _ := pem.Decode(caKeyPEM)
+	if keyBlock == nil {
+		return nil, fmt.Errorf("invalid ca.key PEM")
+	}
+	caPrivAny, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse ca.key: %w", err)
+	}
+
+	parsedIPs := make([]net.IP, 0, len(ips))
+	for _, raw := range ips {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		ip := net.ParseIP(s)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid IP SAN %q", s)
+		}
+		parsedIPs = append(parsedIPs, ip)
+	}
+
+	dnsSet := map[string]bool{}
+	cleanDNS := make([]string, 0, len(dnsNames)+1)
+	for _, d := range dnsNames {
+		s := strings.TrimSpace(d)
+		if s != "" && !dnsSet[s] {
+			dnsSet[s] = true
+			cleanDNS = append(cleanDNS, s)
+		}
+	}
+	if !dnsSet[nodeID] {
+		cleanDNS = append(cleanDNS, nodeID)
+	}
+
+	nodePub, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate node key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	nodeSerial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	nodeTmpl := &x509.Certificate{
+		SerialNumber: nodeSerial,
+		Subject: pkix.Name{
+			CommonName:   nodeID,
+			Organization: []string{"agy-orch"},
+		},
+		DNSNames:    cleanDNS,
+		IPAddresses: parsedIPs,
+		NotBefore:   now.Add(-5 * time.Minute),
+		NotAfter:    now.AddDate(2, 0, 0),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	nodeDER, err := x509.CreateCertificate(rand.Reader, nodeTmpl, caCert, nodePub, caPrivAny)
+	if err != nil {
+		return nil, fmt.Errorf("create node cert: %w", err)
+	}
+	nodeKeyPKCS8, err := x509.MarshalPKCS8PrivateKey(nodePriv)
+	if err != nil {
+		return nil, err
+	}
+
+	certPath := filepath.Join(outDir, nodeID+".crt")
+	keyPath := filepath.Join(outDir, nodeID+".key")
+	if err := writePEM(certPath, "CERTIFICATE", nodeDER, 0o600); err != nil {
+		return nil, err
+	}
+	if err := writePEM(keyPath, "PRIVATE KEY", nodeKeyPKCS8, 0o600); err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		"ca_cert":   filepath.Join(secretsDir, "ca.crt"),
+		"node_cert": certPath,
+		"node_key":  keyPath,
+	}, nil
+}
+
+func writePEM(path, typ string, der []byte, mode os.FileMode) error {
+	block := pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der})
+	if err := os.WriteFile(path, block, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}

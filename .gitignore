@@ -1,0 +1,9 @@
+/orchd
+/bin/
+*.db
+*.db-wal
+*.db-shm
+*.log
+hq/ROSTER.local.md
+hq/TASKS.md
+hq/TASKS.local.md

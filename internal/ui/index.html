@@ -1,0 +1,3390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>orchd — Multi-Node Live Cockpit</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --bg-elev: #161b22;
+    --bg-card: #1c222b;
+    --bg-hover: #222936;
+    --border: #2d3542;
+    --border-strong: #3d4759;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --text-dim: #6e7681;
+    --accent: #58a6ff;
+    --accent-bg: rgba(88, 166, 255, 0.12);
+    --node-0: #818cf8;
+    --node-0-bg: rgba(129, 140, 248, 0.14);
+    --node-1: #34d399;
+    --node-1-bg: rgba(52, 211, 153, 0.14);
+    --node-2: #fbbf24;
+    --node-2-bg: rgba(251, 191, 36, 0.14);
+    --node-3: #f472b6;
+    --node-3-bg: rgba(244, 114, 182, 0.14);
+    --ok: #3fb950;
+    --ok-bg: rgba(63, 185, 80, 0.14);
+    --warn: #d29922;
+    --warn-bg: rgba(210, 153, 34, 0.15);
+    --err: #f85149;
+    --err-bg: rgba(248, 81, 73, 0.14);
+    --run: #58a6ff;
+    --run-bg: rgba(88, 166, 255, 0.15);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  header.topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 15px;
+  }
+
+  .brand-logo {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, var(--node-0), var(--node-1));
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: #0d1117;
+  }
+
+  .topbar-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Sidebar */
+  aside.sidebar {
+    width: 365px;
+    min-width: 280px;
+    max-width: 440px;
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .sidebar-header {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .tab-row {
+    display: flex;
+    gap: 6px;
+  }
+
+  .tab-btn {
+    flex: 1;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .tab-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .tab-btn.active {
+    background: var(--accent-bg);
+    border-color: rgba(88, 166, 255, 0.45);
+    color: var(--accent);
+  }
+
+  .filter-row {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .pill-btn {
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .pill-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .pill-btn.active {
+    background: var(--bg-card);
+    border-color: var(--accent);
+    color: var(--text);
+  }
+
+  .search-input, .field-input, .field-select, .composer-textarea {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+  }
+  .search-input:focus, .field-input:focus, .field-select:focus, .composer-textarea:focus {
+    border-color: var(--accent);
+  }
+  .field-input.mono { font-family: var(--mono); font-size: 12px; }
+
+  .task-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .task-item {
+    flex-shrink: 0;
+    padding: 10px 11px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    text-align: left;
+    width: 100%;
+    color: inherit;
+    font: inherit;
+  }
+  .task-item:hover {
+    background: var(--bg-hover);
+    border-color: var(--border);
+  }
+  .task-item.selected {
+    background: var(--bg-card);
+    border-color: var(--accent);
+  }
+
+  .task-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .task-item-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .task-item-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .task-item-desc {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .task-item-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+  }
+
+  /* Main cockpit pane (split into fixed header + scrollable body + fixed composer) */
+  main.detail {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pane-header {
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+    flex-shrink: 0;
+  }
+
+  .pane-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 20px 24px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .composer-bar {
+    flex-shrink: 0;
+    padding: 12px 24px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-elev);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .composer-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .composer-controls .field-select,
+  .composer-controls .field-input {
+    width: auto;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+
+  .composer-input-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .composer-textarea {
+    flex: 1;
+    min-height: 54px;
+    max-height: 160px;
+    resize: vertical;
+    line-height: 1.45;
+    padding: 8px 11px;
+  }
+
+  .composer-btns {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .empty-state {
+    margin: auto;
+    max-width: 520px;
+    text-align: center;
+    color: var(--text-muted);
+    padding: 32px 20px;
+  }
+  .empty-state h2 {
+    margin: 0 0 8px;
+    color: var(--text);
+    font-size: 18px;
+  }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-top: 18px;
+  }
+  .stat-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+  }
+  .stat-val {
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--text);
+    font-family: var(--mono);
+  }
+  .stat-lbl {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  /* Badges & Spinner */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--mono);
+    white-space: nowrap;
+  }
+  button.badge {
+    cursor: pointer;
+    font: inherit;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  button.badge:hover { filter: brightness(1.15); }
+  .badge-node-0 { background: var(--node-0-bg); color: var(--node-0); border: 1px solid rgba(129, 140, 248, 0.3); }
+  .badge-node-1 { background: var(--node-1-bg); color: var(--node-1); border: 1px solid rgba(52, 211, 153, 0.3); }
+  .badge-node-2 { background: var(--node-2-bg); color: var(--node-2); border: 1px solid rgba(251, 191, 36, 0.3); }
+  .badge-node-3 { background: var(--node-3-bg); color: var(--node-3); border: 1px solid rgba(244, 114, 182, 0.3); }
+  .badge-node-other { background: var(--bg-card); color: var(--text-muted); border: 1px solid var(--border); }
+
+  .badge-status-running { background: var(--run-bg); color: var(--run); border: 1px solid rgba(88, 166, 255, 0.35); }
+  .badge-status-queued,
+  .badge-status-waiting_context { background: var(--run-bg); color: var(--accent); border: 1px solid rgba(88, 166, 255, 0.25); }
+  .badge-status-awaiting_approval { background: var(--warn-bg); color: var(--warn); border: 1px solid rgba(210, 153, 34, 0.4); }
+  .badge-status-completed,
+  .badge-status-online { background: var(--ok-bg); color: var(--ok); border: 1px solid rgba(63, 185, 80, 0.35); }
+  .badge-status-failed,
+  .badge-status-timed_out,
+  .badge-status-unreachable { background: var(--err-bg); color: var(--err); border: 1px solid rgba(248, 81, 73, 0.35); }
+  .badge-status-cancelled,
+  .badge-status-disabled { background: rgba(139, 148, 158, 0.14); color: var(--text-muted); border: 1px solid var(--border); }
+
+  .badge-cap {
+    background: var(--bg);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+    font-weight: 500;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  .spinner {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.75s linear infinite;
+    flex-shrink: 0;
+  }
+  .spinner-lg {
+    width: 18px;
+    height: 18px;
+    border-width: 2.5px;
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  .dot-live {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    display: inline-block;
+    animation: pulse 1.8s ease-in-out infinite;
+  }
+  .dot-warn { background: var(--warn); }
+  .dot-err { background: var(--err); animation: none; }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-card);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--text-muted); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: #238636;
+    border-color: #2ea043;
+    color: #fff;
+  }
+  .btn-primary:hover:not(:disabled) { background: #2ea043; border-color: #3fb950; }
+  .btn-accent {
+    background: rgba(88, 166, 255, 0.18);
+    border-color: rgba(88, 166, 255, 0.45);
+    color: var(--accent);
+  }
+  .btn-accent:hover:not(:disabled) { background: rgba(88, 166, 255, 0.28); }
+  .btn-danger {
+    background: rgba(248, 81, 73, 0.15);
+    border-color: rgba(248, 81, 73, 0.5);
+    color: var(--err);
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(248, 81, 73, 0.25); }
+  .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+  /* Cards & Chat Turns */
+  .card, .turn-card {
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    background: rgba(255, 255, 255, 0.02);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .card-body {
+    padding: 14px 16px;
+  }
+
+  .turn-prompt {
+    padding: 12px 16px;
+    background: rgba(88, 166, 255, 0.06);
+    border-bottom: 1px solid var(--border);
+  }
+  .turn-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .turn-response {
+    padding: 14px 16px;
+  }
+
+  .detail-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .detail-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .detail-badges {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .detail-meta-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-family: var(--mono);
+  }
+  .detail-meta-grid span strong {
+    color: var(--text-dim);
+    font-weight: 500;
+    margin-right: 4px;
+  }
+  .detail-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .approval-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+    padding: 12px 16px;
+    border-radius: 10px;
+    background: var(--warn-bg);
+    border: 1px solid rgba(210, 153, 34, 0.45);
+    color: #f2cc60;
+  }
+
+  .prompt-box {
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text);
+  }
+
+  .error-box {
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: var(--err-bg);
+    border: 1px solid rgba(248, 81, 73, 0.4);
+    color: #ffa198;
+    font-family: var(--mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .live-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .live-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .live-chip.ok { border-color: rgba(63, 185, 80, 0.35); color: var(--ok); }
+  .live-chip.err { border-color: rgba(248, 81, 73, 0.35); color: var(--err); }
+  .live-chip.run { border-color: rgba(88, 166, 255, 0.35); color: var(--run); }
+
+  .thought-box {
+    margin-bottom: 10px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+  .thought-box pre {
+    margin: 6px 0 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    max-height: 180px;
+    overflow: auto;
+  }
+
+  /* Markdown rendering */
+  .md-body {
+    font-size: 14px;
+    line-height: 1.65;
+    word-break: break-word;
+  }
+  .md-body p { margin: 0 0 10px; }
+  .md-body p:last-child { margin-bottom: 0; }
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+    margin: 14px 0 8px;
+    color: var(--text);
+    line-height: 1.3;
+  }
+  .md-body h1 { font-size: 18px; }
+  .md-body h2 { font-size: 16px; }
+  .md-body h3 { font-size: 14px; }
+  .md-body ul, .md-body ol { margin: 6px 0 10px; padding-left: 22px; }
+  .md-body li { margin: 3px 0; }
+  .md-body code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .md-body pre {
+    margin: 10px 0;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .md-body pre code {
+    background: transparent;
+    border: none;
+    padding: 0;
+    font-size: 12px;
+  }
+
+  pre.json-pre {
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    overflow: auto;
+    max-height: 520px;
+    color: #c9d1d9;
+  }
+
+  details.collapsible {
+    margin-top: 10px;
+  }
+  details.collapsible summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-muted);
+    user-select: none;
+  }
+  details.collapsible summary:hover { color: var(--text); }
+
+  /* Timeline */
+  .timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .tl-item {
+    display: flex;
+    gap: 12px;
+    padding: 9px 0;
+    border-bottom: 1px solid rgba(45, 53, 66, 0.55);
+  }
+  .tl-item:last-child { border-bottom: none; }
+  .tl-dot-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: 5px;
+    width: 14px;
+    flex-shrink: 0;
+  }
+  .tl-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .tl-dot.ok { background: var(--ok); }
+  .tl-dot.warn { background: var(--warn); }
+  .tl-dot.err { background: var(--err); }
+  .tl-dot.muted { background: var(--text-dim); }
+
+  .tl-content {
+    flex: 1;
+    min-width: 0;
+  }
+  .tl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tl-type {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .tl-time {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .tl-summary {
+    margin-top: 3px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .running-placeholder {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--accent);
+    font-size: 13px;
+    padding: 6px 0;
+  }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(1, 4, 9, 0.82);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 100;
+  }
+  .modal-backdrop.hidden { display: none; }
+  .modal {
+    width: 100%;
+    max-width: 520px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 22px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  }
+  .modal h2 {
+    margin: 0 0 6px;
+    font-size: 18px;
+  }
+  .modal p {
+    margin: 0 0 14px;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+  .form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 10px;
+  }
+  .form-field label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .cmd-hint {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--node-1);
+    margin-bottom: 14px;
+  }
+  .token-input {
+    width: 100%;
+    padding: 9px 11px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    margin-bottom: 10px;
+    outline: none;
+  }
+  .token-input:focus { border-color: var(--accent); }
+  .modal-error {
+    color: var(--err);
+    font-size: 12px;
+    margin-bottom: 10px;
+    min-height: 18px;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    z-index: 120;
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.16s, transform 0.16s;
+    pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  @media (max-width: 820px) {
+    .workspace { flex-direction: column; }
+    aside.sidebar { width: 100%; max-width: none; height: 38vh; border-right: none; border-bottom: 1px solid var(--border); }
+    .pane-header, .pane-scroll, .composer-bar { padding-left: 14px; padding-right: 14px; }
+    .form-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">OR</span>
+      <span>orchd</span>
+      <span id="localNodeBadge" class="badge badge-node-other">connecting...</span>
+      <span id="peerListenersBadge" class="badge hidden" title=""></span>
+    </div>
+    <div class="topbar-meta" id="peersBar"></div>
+    <div class="topbar-actions">
+      <button class="btn btn-primary btn-sm" id="btnNewPrompt" type="button" title="Ctrl+K">+ New Prompt</button>
+      <span id="sseBadge" class="badge badge-cap" title="Real-time SSE stream status">
+        <span class="dot-live dot-warn" id="sseDot"></span> <span id="sseLabel">connecting</span>
+      </span>
+      <button class="btn btn-sm" id="btnAlerts" type="button" title="Toggle desktop alerts when tasks finish or need approval">Alerts: Off</button>
+      <button class="btn btn-sm" id="btnRefresh" type="button">Refresh</button>
+      <button class="btn btn-sm" id="btnToken" type="button">Token / Disconnect</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="tab-row">
+          <button class="tab-btn active" id="tabThreads" type="button">Threads (<span id="threadCount">0</span>)</button>
+          <button class="tab-btn" id="tabTasks" type="button">Tasks (<span id="taskCount">0</span>)</button>
+          <button class="tab-btn" id="tabSessions" type="button">Sessions (<span id="sessionCount">0</span>)</button>
+        </div>
+        <div class="filter-row" id="nodeFilters">
+          <button class="pill-btn active" data-node="all" type="button">All Nodes</button>
+        </div>
+        <div class="filter-row" id="statusFilters">
+          <button class="pill-btn active" data-status="all" type="button">All</button>
+          <button class="pill-btn" data-status="active" type="button">Active</button>
+          <button class="pill-btn" data-status="completed" type="button">Done</button>
+          <button class="pill-btn" data-status="failed" type="button">Failed</button>
+        </div>
+        <input class="search-input" id="searchInput" type="search" placeholder="Filter threads, tasks, workspace, ID..." autocomplete="off">
+      </div>
+      <div class="task-list" id="sidebarList"></div>
+    </aside>
+
+    <main class="detail" id="detailPane">
+      <div class="pane-scroll">
+        <div class="empty-state">
+          <h2>Multi-Node Live Cockpit</h2>
+          <p>Select a conversation thread or task on the left, or press <strong>+ New Prompt</strong> (<code>Ctrl+K</code>) to start a live ACP session on this node or a configured peer.</p>
+          <div class="stats-grid" id="summaryStats">
+            <div class="stat-card"><div class="stat-val" id="statTotal">0</div><div class="stat-lbl">Tasks</div></div>
+            <div class="stat-card"><div class="stat-val" id="statRunning">0</div><div class="stat-lbl">Active</div></div>
+            <div class="stat-card"><div class="stat-val" id="statApproval">0</div><div class="stat-lbl">Pending Approval</div></div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- Bearer Token Auth Modal -->
+<div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+  <div class="modal">
+    <h2 id="authTitle">Connect to Local orchd</h2>
+    <p>Enter your local Bearer token to authenticate API requests and live SSE streaming. Stored only in this browser's <code>localStorage</code> and sent only to <code>127.0.0.1</code>.</p>
+    <div class="cmd-hint">
+      <code>cat ~/.config/orch/secrets/local.token</code>
+      <button class="btn btn-sm" id="btnCopyHint" type="button">Copy</button>
+    </div>
+    <input class="token-input" id="tokenInput" type="password" placeholder="Paste Bearer token..." autocomplete="off" spellcheck="false">
+    <div class="modal-error" id="authError"></div>
+    <div class="modal-actions">
+      <button class="btn" id="btnClearToken" type="button">Clear Saved Token</button>
+      <button class="btn btn-primary" id="btnSaveToken" type="button">Connect</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Prompt / Submit Modal -->
+<div class="modal-backdrop hidden" id="newPromptModal" role="dialog" aria-modal="true" aria-labelledby="npTitle">
+  <div class="modal">
+    <h2 id="npTitle">New Orchestrated Prompt</h2>
+    <p>Run or resume a task across this node and configured mTLS peers.</p>
+    <div class="form-grid">
+      <div class="form-field">
+        <label for="npNode">Target Node</label>
+        <select class="field-select" id="npNode"></select>
+      </div>
+      <div class="form-field">
+        <label for="npCap">Capability</label>
+        <select class="field-select" id="npCap"></select>
+      </div>
+    </div>
+    <div class="form-field">
+      <label for="npWorkspace" id="npWorkspaceLabel">Workspace</label>
+      <input class="field-input mono" id="npWorkspace" list="workspaceList" placeholder="/path/to/workspace" autocomplete="off">
+      <datalist id="workspaceList"></datalist>
+    </div>
+    <div class="form-field">
+      <label for="npConvId">Conversation ID (optional — resume existing)</label>
+      <input class="field-input mono" id="npConvId" placeholder="Leave blank for a new conversation" autocomplete="off">
+    </div>
+    <div class="form-field">
+      <label for="npText">Prompt / Description</label>
+      <textarea class="composer-textarea" id="npText" rows="4" placeholder="Write prompt... (Ctrl+Enter to submit)"></textarea>
+    </div>
+    <div class="modal-error" id="npError"></div>
+    <div class="modal-actions">
+      <button class="btn" id="btnNpCancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="btnNpSubmit" type="button">Send Prompt</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const TOKEN_KEY = 'orchd_local_token';
+  const ALERTS_KEY = 'orchd_desktop_alerts';
+  const ACTIVE_STATUSES = new Set(['running', 'queued', 'awaiting_approval', 'waiting_context']);
+  const SPINNER_STATUSES = new Set(['running', 'awaiting_approval', 'queued', 'waiting_context']);
+  const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'timed_out']);
+
+  const state = {
+    token: localStorage.getItem(TOKEN_KEY) || '',
+    alertsEnabled: localStorage.getItem(ALERTS_KEY) === '1',
+    localNode: '',
+    health: null,
+    peers: [],
+    capsByNode: {},
+    tasks: [],
+    knownStatuses: {},
+    sessions: [],
+    taskDetails: {},       // taskId -> { task, events, approval, synced_from }
+    liveBuffers: {},       // taskId -> { text, thought, chips: [], seenEventKeys: Set, fallbackNote: '' }
+    sidebarTab: 'threads', // 'threads' | 'tasks' | 'sessions'
+    viewMode: 'empty',     // 'empty' | 'thread' | 'task'
+    selectedConvId: null,
+    selectedTaskId: null,
+    composerDrafts: {},    // key -> draft string
+    composerNode: {},      // key -> target node
+    composerCap: {},       // key -> capability
+    composerSending: false,
+    nodeFilter: 'all',
+    statusFilter: 'all',
+    search: '',
+    rawResultTasks: new Set(),
+    sseStatus: 'disconnected', // 'live' | 'reconnecting' | 'disconnected'
+    sseAbort: null,
+    sseTimer: null,
+    sseBackoff: 1000,
+    lastLocalEventID: 0,
+    listTimer: null,
+    peerTimer: null,
+    refreshPending: null,
+    rafPending: false,
+    dirtyLiveTasks: new Set(),
+    lastPeersHtml: '',
+    lastNodeFiltersSig: '',
+    lastSidebarSig: '',
+    lastMainSig: '',
+    deferredMainRender: false,
+    pendingRoute: null,
+    applyingRoute: false,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  function safeDecodeURIComponent(s) {
+    try { return decodeURIComponent(s); } catch { return s; }
+  }
+
+  function parseDeepLink(loc = window.location) {
+    if (!loc) return null;
+    const rawHash = String(loc.hash || '').replace(/^#\/?/, '').replace(/\/+$/, '');
+    if (rawHash) {
+      const slash = rawHash.indexOf('/');
+      if (slash > 0) {
+        const prefix = rawHash.slice(0, slash).toLowerCase();
+        const id = safeDecodeURIComponent(rawHash.slice(slash + 1)).trim();
+        if (id) {
+          if (prefix === 'thread' || prefix === 'conv') return { kind: 'thread', id };
+          if (prefix === 'task') return { kind: 'task', id };
+        }
+      }
+    }
+    if (loc.search) {
+      try {
+        const params = new URLSearchParams(loc.search);
+        const threadId = (params.get('thread') || params.get('conv') || '').trim();
+        if (threadId) return { kind: 'thread', id: threadId };
+        const taskId = (params.get('task') || '').trim();
+        if (taskId) return { kind: 'task', id: taskId };
+      } catch {}
+    }
+    return null;
+  }
+
+  function buildDeepLinkHash(kind, id) {
+    const enc = encodeURIComponent(String(id || ''));
+    if (kind === 'thread') return '#thread/' + enc;
+    if (kind === 'task') return '#task/' + enc;
+    return '';
+  }
+
+  function buildDeepLinkUrl(kind, id) {
+    const hash = buildDeepLinkHash(kind, id);
+    return window.location.origin + '/ui' + hash;
+  }
+
+  function syncUrlForRoute(kind, id, opts = {}) {
+    if (!kind || !id || !window.history) return;
+    const targetHash = buildDeepLinkHash(kind, id);
+    if (!targetHash) return;
+    const pathname = window.location.pathname || '/ui';
+    const hasQuery = Boolean(window.location.search);
+    if (window.location.hash === targetHash && !hasQuery) return;
+    const targetUrl = pathname + targetHash;
+    try {
+      if (opts.replace) {
+        window.history.replaceState({ kind, id }, '', targetUrl);
+      } else {
+        window.history.pushState({ kind, id }, '', targetUrl);
+      }
+    } catch {
+      window.location.hash = targetHash;
+    }
+  }
+
+  async function copyTextToClipboard(text, successMsg) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(successMsg);
+        return;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) {
+        showToast(successMsg);
+        return;
+      }
+    } catch {}
+    showToast('Copy failed — select manually');
+  }
+
+  function normalizeSessionWorkspace(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.startsWith('[')) {
+      try {
+        const arr = JSON.parse(s);
+        if (Array.isArray(arr) && arr.length && typeof arr[0] === 'string') {
+          return arr[0].replace(/^file:\/\//, '').trim();
+        }
+      } catch {}
+    }
+    return s.replace(/^file:\/\//, '').trim();
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function nodeBadgeClass(node) {
+    const n = (node || '').trim().toLowerCase();
+    if (!n || n === 'unknown') return 'badge-node-other';
+    if (state.localNode && n === state.localNode.toLowerCase()) return 'badge-node-0';
+    let hash = 2166136261;
+    for (let i = 0; i < n.length; i++) {
+      hash ^= n.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const slot = 1 + (Math.abs(hash) % 3);
+    return 'badge-node-' + slot;
+  }
+
+  function statusBadgeHtml(status) {
+    const s = (status || 'unknown').toLowerCase();
+    const cls = 'badge badge-status-' + s.replace(/[^a-z0-9_]/g, '');
+    const spin = SPINNER_STATUSES.has(s) ? '<span class="spinner" aria-hidden="true"></span>' : '';
+    return `<span class="${cls}">${spin}${escapeHtml(s)}</span>`;
+  }
+
+  function formatRelTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+    if (sec < 5) return 'just now';
+    if (sec < 60) return sec + 's ago';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + 'm ago';
+    const hr = Math.floor(min / 60);
+    if (hr < 24) return hr + 'h ago';
+    return Math.floor(hr / 24) + 'd ago';
+  }
+
+  function formatClock(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function refreshRelativeTimes(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-rel-iso]').forEach((el) => {
+      const iso = el.dataset.relIso;
+      if (iso) el.textContent = formatRelTime(iso);
+    });
+  }
+
+  function hasSelectionInDetailPane() {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || !sel.toString()) return false;
+    const pane = $('detailPane');
+    if (!pane) return false;
+    const a = sel.anchorNode;
+    const f = sel.focusNode;
+    return Boolean((a && pane.contains(a)) || (f && pane.contains(f)));
+  }
+
+  function extractTaskWorkspace(t) {
+    if (!t || !t.context || typeof t.context !== 'object') return '';
+    return String(t.context.workspace || t.context.path || '').trim();
+  }
+
+  function extractPromptText(t) {
+    if (!t) return '';
+    const desc = (t.description || '').trim();
+    if (desc) return desc;
+    if (t.context && typeof t.context === 'object') {
+      for (const k of ['prompt', 'message', 'query', 'workspace', 'path']) {
+        if (typeof t.context[k] === 'string' && t.context[k].trim()) {
+          return t.context[k].trim();
+        }
+      }
+    }
+    return '';
+  }
+
+  function isNonEmptyObject(v) {
+    return v && typeof v === 'object' && Object.keys(v).length > 0;
+  }
+
+  // Lightweight XSS-safe Markdown renderer (escapes HTML first)
+  function renderMarkdown(raw) {
+    if (!raw) return '';
+    const text = String(raw).replace(/\r\n/g, '\n');
+    const codeBlocks = [];
+    const placeholder = (i) => `\x00CODEBLOCK${i}\x00`;
+    const work = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${escapeHtml(code.replace(/\n$/, ''))}</code></pre>`);
+      return placeholder(idx);
+    });
+
+    const lines = work.split('\n');
+    const out = [];
+    let inUl = false;
+    let inOl = false;
+
+    const closeLists = () => {
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (inOl) { out.push('</ol>'); inOl = false; }
+    };
+
+    const inlineFmt = (s) => {
+      let h = escapeHtml(s);
+      h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+      h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      h = h.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      return h;
+    };
+
+    for (const line of lines) {
+      const cbMatch = line.trim().match(/^\x00CODEBLOCK(\d+)\x00$/);
+      if (cbMatch) {
+        closeLists();
+        out.push(codeBlocks[Number(cbMatch[1])]);
+        continue;
+      }
+      if (!line.trim()) {
+        closeLists();
+        continue;
+      }
+      const hMatch = line.match(/^(#{1,4})\s+(.*)$/);
+      if (hMatch) {
+        closeLists();
+        const lvl = hMatch[1].length;
+        out.push(`<h${lvl}>${inlineFmt(hMatch[2])}</h${lvl}>`);
+        continue;
+      }
+      const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
+      if (ulMatch) {
+        if (inOl) { out.push('</ol>'); inOl = false; }
+        if (!inUl) { out.push('<ul>'); inUl = true; }
+        out.push(`<li>${inlineFmt(ulMatch[1])}</li>`);
+        continue;
+      }
+      const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        if (!inOl) { out.push('<ol>'); inOl = true; }
+        out.push(`<li>${inlineFmt(olMatch[1])}</li>`);
+        continue;
+      }
+      closeLists();
+      out.push(`<p>${inlineFmt(line)}</p>`);
+    }
+    closeLists();
+    return out.join('\n').replace(/\x00CODEBLOCK(\d+)\x00/g, (_, idx) => codeBlocks[Number(idx)] || '');
+  }
+
+  function extractResultText(result) {
+    if (result == null) return '';
+    if (typeof result === 'string') return result;
+    if (typeof result !== 'object') return String(result);
+
+    const directKeys = ['response_text', 'text', 'response', 'output', 'message', 'content', 'summary', 'stdout'];
+    for (const k of directKeys) {
+      if (typeof result[k] === 'string' && result[k].trim()) {
+        return result[k];
+      }
+    }
+    for (const evKey of ['last_event', 'final_event']) {
+      const fe = result[evKey];
+      if (fe && typeof fe === 'object') {
+        for (const k of directKeys) {
+          if (typeof fe[k] === 'string' && fe[k].trim()) return fe[k];
+        }
+        if (fe.result && typeof fe.result === 'object') {
+          for (const k of directKeys) {
+            if (typeof fe.result[k] === 'string' && fe.result[k].trim()) return fe.result[k];
+          }
+        }
+      }
+    }
+    return '';
+  }
+
+  function getLiveBuffer(taskId) {
+    if (!state.liveBuffers[taskId]) {
+      state.liveBuffers[taskId] = {
+        text: '',
+        thought: '',
+        chips: [],
+        seenKeys: new Set(),
+      };
+    }
+    return state.liveBuffers[taskId];
+  }
+
+  function ingestTaskEvent(taskId, ev, fromHistory = false) {
+    if (!taskId || !ev) return false;
+    const buf = getLiveBuffer(taskId);
+    const evKey = ev.id > 0
+      ? `id:${ev.id}`
+      : `tmp:${ev.created_at || ''}:${ev.event_type || ''}:${JSON.stringify(ev.payload || {})}`;
+    if (buf.seenKeys.has(evKey)) return false;
+    buf.seenKeys.add(evKey);
+
+    const type = ev.event_type || '';
+    const p = ev.payload;
+    let changed = false;
+
+    if (type === 'agy_event' && p && typeof p === 'object') {
+      if (p.update && typeof p.update === 'object') {
+        const u = p.update;
+        const subType = String(u.sessionUpdate || u.type || '').toLowerCase();
+        const contentText = (u.content && typeof u.content === 'object' && typeof u.content.text === 'string')
+          ? u.content.text
+          : (typeof u.text === 'string' ? u.text : '');
+
+        if (subType === 'agent_message_chunk') {
+          if (contentText) {
+            buf.text += contentText;
+            changed = true;
+          }
+        } else if (subType === 'agent_thought_chunk') {
+          if (contentText) {
+            buf.thought += contentText;
+            changed = true;
+          }
+        } else if (subType === 'tool_call' || subType === 'tool_call_update') {
+          const tc = (u.toolCall && typeof u.toolCall === 'object') ? u.toolCall : u;
+          const label = tc.title || tc.name || subType;
+          const st = tc.status || u.status || '';
+          const cls = st === 'completed' ? 'ok' : (st === 'failed' || st === 'error' ? 'err' : 'run');
+          const chipId = tc.toolCallId || '';
+          const chipText = `${label}${st ? ' (' + st + ')' : ''}`;
+          if (chipId) {
+            const existing = buf.chips.find((c) => c.id === chipId);
+            if (existing) {
+              existing.label = chipText;
+              existing.cls = cls;
+            } else {
+              buf.chips.push({ id: chipId, label: chipText, cls });
+            }
+          } else {
+            buf.chips.push({ id: '', label: chipText, cls });
+          }
+          if (buf.chips.length > 16) buf.chips.shift();
+          changed = true;
+        }
+      } else if (p.step_update && typeof p.step_update === 'object') {
+        const su = p.step_update;
+        if (typeof su.text_delta === 'string' && su.text_delta) {
+          buf.text += su.text_delta;
+          changed = true;
+        } else if (su.tool_name || su.tool) {
+          buf.chips.push({
+            id: '',
+            label: `${su.tool_name || su.tool}${su.state ? ' (' + su.state + ')' : ''}`,
+            cls: 'run',
+          });
+          if (buf.chips.length > 16) buf.chips.shift();
+          changed = true;
+        }
+      } else if (typeof p.delta === 'string' && p.delta) {
+        buf.text += p.delta;
+        changed = true;
+      } else if (typeof p.text === 'string' && p.text && !fromHistory) {
+        buf.text = p.text;
+        changed = true;
+      }
+    } else if (type === 'acp_permission' && p && typeof p === 'object') {
+      buf.chips.push({
+        id: '',
+        label: `${p.allowed ? 'Allowed' : 'Denied'}: ${p.title || p.tool_kind || 'tool'}`,
+        cls: p.allowed ? 'ok' : 'err',
+      });
+      if (buf.chips.length > 16) buf.chips.shift();
+      changed = true;
+    } else if (type === 'model_fallback' && p && typeof p === 'object') {
+      buf.chips.push({
+        id: '',
+        label: `Fallback: ${p.from_model || ''} -> ${p.to_model || ''}`,
+        cls: 'err',
+      });
+      changed = true;
+    } else if (type === 'acp_session_reloaded') {
+      buf.chips.push({ id: '', label: 'Session reloaded cleanly', cls: 'ok' });
+      changed = true;
+    }
+
+    if (changed && !fromHistory) {
+      scheduleLiveDOMUpdate(taskId);
+    }
+    return changed;
+  }
+
+  function hydrateLiveBufferFromDetail(detail) {
+    if (!detail || !detail.task) return;
+    const events = Array.isArray(detail.events) ? detail.events.slice() : [];
+    events.sort((a, b) => (a.id || 0) - (b.id || 0));
+    for (const ev of events) {
+      ingestTaskEvent(detail.task.task_id, ev, true);
+    }
+  }
+
+  function scheduleLiveDOMUpdate(taskId) {
+    state.dirtyLiveTasks.add(taskId);
+    if (state.rafPending) return;
+    state.rafPending = true;
+    requestAnimationFrame(() => {
+      state.rafPending = false;
+      const ids = Array.from(state.dirtyLiveTasks);
+      state.dirtyLiveTasks.clear();
+      for (const id of ids) {
+        applyLiveTaskDOM(id);
+      }
+    });
+  }
+
+  function renderLiveFragmentsHtml(taskId, isActive) {
+    const buf = state.liveBuffers[taskId];
+    if (!buf) return '';
+    let html = '';
+    if (buf.chips.length > 0) {
+      html += `<div class="live-chips">${buf.chips.map((c) => `<span class="live-chip ${escapeHtml(c.cls)}">${escapeHtml(c.label)}</span>`).join('')}</div>`;
+    }
+    if (buf.thought) {
+      html += `<details class="thought-box"${isActive ? ' open' : ''}><summary>Thinking stream (${buf.thought.length} chars)</summary><pre>${escapeHtml(buf.thought)}</pre></details>`;
+    }
+    if (buf.text) {
+      html += `<div class="md-body">${renderMarkdown(buf.text)}</div>`;
+    }
+    return html;
+  }
+
+  function applyLiveTaskDOM(taskId) {
+    const slot = document.querySelector(`[data-live-slot="${CSS.escape(taskId)}"]`);
+    if (!slot) return;
+    const t = state.tasks.find((x) => x.task_id === taskId) || (state.taskDetails[taskId] && state.taskDetails[taskId].task);
+    const isActive = t ? ACTIVE_STATUSES.has(t.status) : true;
+    const hasFinalResult = t && !isActive && Boolean(extractResultText(t.result));
+    if (hasFinalResult) return; // Final response already shown
+
+    const scroller = $('paneScrollContainer');
+    const wasNearBottom = scroller ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90) : false;
+
+    const liveHtml = renderLiveFragmentsHtml(taskId, isActive);
+    if (liveHtml) {
+      slot.innerHTML = liveHtml;
+    }
+
+    if (wasNearBottom && scroller) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }
+
+  async function apiFetch(path, opts = {}) {
+    if (!state.token) {
+      openAuthModal('Please enter your local Bearer token.');
+      throw new Error('missing token');
+    }
+    const headers = Object.assign({}, opts.headers || {}, {
+      'Authorization': 'Bearer ' + state.token,
+    });
+    if (opts.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await fetch(path, Object.assign({}, opts, { headers }));
+    if (resp.status === 401) {
+      openAuthModal('Token rejected (401 Unauthorized). Please check ~/.config/orch/secrets/local.token.');
+      throw new Error('unauthorized');
+    }
+    const text = await resp.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    if (!resp.ok) {
+      throw new Error((data && data.error) || ('HTTP ' + resp.status));
+    }
+    return data;
+  }
+
+  // Notifications
+  function updateAlertsButton() {
+    const btn = $('btnAlerts');
+    const supported = typeof Notification !== 'undefined';
+    if (!supported) {
+      btn.textContent = 'Alerts: N/A';
+      btn.disabled = true;
+      return;
+    }
+    const on = state.alertsEnabled && Notification.permission === 'granted';
+    btn.textContent = on ? 'Alerts: On' : 'Alerts: Off';
+    btn.classList.toggle('btn-accent', on);
+  }
+
+  async function toggleAlerts() {
+    if (typeof Notification === 'undefined') return;
+    if (state.alertsEnabled && Notification.permission === 'granted') {
+      state.alertsEnabled = false;
+      localStorage.setItem(ALERTS_KEY, '0');
+      updateAlertsButton();
+      showToast('Desktop alerts paused');
+      return;
+    }
+    const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    if (perm === 'granted') {
+      state.alertsEnabled = true;
+      localStorage.setItem(ALERTS_KEY, '1');
+      updateAlertsButton();
+      showToast('Desktop alerts enabled');
+    } else {
+      state.alertsEnabled = false;
+      localStorage.setItem(ALERTS_KEY, '0');
+      updateAlertsButton();
+      showToast('Browser notification permission denied');
+    }
+  }
+
+  function maybeNotifyTaskTransition(task, prevStatus) {
+    if (!task || !prevStatus || prevStatus === task.status) return;
+    const interesting = task.status === 'awaiting_approval' || TERMINAL_STATUSES.has(task.status);
+    if (!interesting) return;
+    if (!state.alertsEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    if (!document.hidden) return;
+
+    try {
+      const node = task.recipient_node || state.localNode || 'orchd';
+      const title = task.status === 'awaiting_approval'
+        ? `[${node}] Approval required: ${task.capability}`
+        : `[${node}] Task ${task.status}: ${task.capability}`;
+      const body = extractPromptText(task) || task.task_id;
+      const n = new Notification(title, { body: body.slice(0, 140), tag: task.task_id });
+      n.onclick = () => {
+        window.focus();
+        if (task.conversation_id) selectThread(task.conversation_id);
+        else selectTask(task.task_id);
+      };
+    } catch {}
+  }
+
+  function updateSSEBadge() {
+    const dot = $('sseDot');
+    const lbl = $('sseLabel');
+    if (!dot || !lbl) return;
+    if (state.sseStatus === 'live') {
+      dot.className = 'dot-live';
+      lbl.textContent = 'SSE live';
+    } else if (state.sseStatus === 'reconnecting') {
+      dot.className = 'dot-live dot-warn';
+      lbl.textContent = 'reconnecting…';
+    } else {
+      dot.className = 'dot-live dot-err';
+      lbl.textContent = 'polling';
+    }
+  }
+
+  function disconnectSSE() {
+    clearTimeout(state.sseTimer);
+    state.sseTimer = null;
+    if (state.sseAbort) {
+      try { state.sseAbort.abort(); } catch {}
+      state.sseAbort = null;
+    }
+    state.sseStatus = 'disconnected';
+    updateSSEBadge();
+  }
+
+  async function connectSSE() {
+    if (!state.token) return;
+    clearTimeout(state.sseTimer);
+    if (state.sseAbort) {
+      try { state.sseAbort.abort(); } catch {}
+    }
+    const ctrl = new AbortController();
+    state.sseAbort = ctrl;
+    state.sseStatus = 'reconnecting';
+    updateSSEBadge();
+
+    try {
+      const q = state.lastLocalEventID > 0 ? `?since_id=${state.lastLocalEventID}` : '';
+      const resp = await fetch('/v1/events/stream' + q, {
+        headers: { 'Authorization': 'Bearer ' + state.token },
+        signal: ctrl.signal,
+      });
+      if (resp.status === 401) {
+        openAuthModal('Token rejected (401 Unauthorized).');
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        throw new Error('SSE HTTP ' + resp.status);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let evName = 'message';
+      let dataLines = [];
+
+      const dispatchFrame = () => {
+        if (!dataLines.length) { evName = 'message'; return; }
+        const rawData = dataLines.join('\n');
+        dataLines = [];
+        let obj = null;
+        try { obj = JSON.parse(rawData); } catch {}
+        if (evName === 'hello') {
+          state.sseStatus = 'live';
+          state.sseBackoff = 1000;
+          updateSSEBadge();
+        } else if (obj && evName === 'task_event') {
+          handleSSETaskEvent(obj);
+        } else if (obj && evName === 'task_updated') {
+          handleSSETaskUpdated(obj);
+        }
+        evName = 'message';
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nlIdx;
+        while ((nlIdx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nlIdx).replace(/\r$/, '');
+          buf = buf.slice(nlIdx + 1);
+          if (line === '') {
+            dispatchFrame();
+          } else if (line.startsWith(':')) {
+            // SSE comment keepalive
+          } else if (line.startsWith('event:')) {
+            evName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+    }
+
+    if (state.sseAbort !== ctrl || !state.token) return;
+    state.sseStatus = 'reconnecting';
+    updateSSEBadge();
+    const wait = state.sseBackoff;
+    state.sseBackoff = Math.min(state.sseBackoff * 2, 8000);
+    state.sseTimer = setTimeout(connectSSE, wait);
+  }
+
+  function handleSSETaskEvent(n) {
+    if (!n || !n.task_id || !n.event) return;
+    if (!n.node_id && n.event.id > state.lastLocalEventID) {
+      state.lastLocalEventID = n.event.id;
+    }
+    ingestTaskEvent(n.task_id, n.event, false);
+
+    // Append to cached detail events if present
+    const det = state.taskDetails[n.task_id];
+    if (det && Array.isArray(det.events)) {
+      const exists = n.event.id > 0 && det.events.some((e) => e.id === n.event.id);
+      if (!exists) {
+        det.events.unshift(n.event);
+      }
+    }
+  }
+
+  function handleSSETaskUpdated(n) {
+    if (!n || !n.task_id) return;
+    const existing = state.tasks.find((t) => t.task_id === n.task_id);
+    if (existing) {
+      const prev = state.knownStatuses[n.task_id] || existing.status;
+      if (n.status) existing.status = n.status;
+      if (n.conversation_id) existing.conversation_id = n.conversation_id;
+      state.knownStatuses[n.task_id] = existing.status;
+      maybeNotifyTaskTransition(existing, prev);
+    }
+    scheduleRefreshCoalesced(n.task_id);
+  }
+
+  function scheduleRefreshCoalesced(taskId) {
+    if (state.refreshPending) return;
+    state.refreshPending = setTimeout(async () => {
+      state.refreshPending = null;
+      await Promise.all([loadHealth(), loadTasks()]);
+      if (state.viewMode === 'task' && state.selectedTaskId === taskId) {
+        await loadTaskDetail(taskId, true);
+      } else if (state.viewMode === 'thread' && state.selectedConvId) {
+        await loadThreadDetails(state.selectedConvId, true);
+      }
+    }, 180);
+  }
+
+  // Auth modal
+  function openAuthModal(errMsg = '') {
+    stopTimers();
+    disconnectSSE();
+    $('authError').textContent = errMsg;
+    $('tokenInput').value = state.token;
+    $('authModal').classList.remove('hidden');
+    setTimeout(() => $('tokenInput').focus(), 30);
+  }
+
+  function closeAuthModal() {
+    $('authModal').classList.add('hidden');
+    $('authError').textContent = '';
+  }
+
+  async function connectWithToken(rawToken) {
+    const tok = rawToken.trim();
+    if (!tok) {
+      $('authError').textContent = 'Token cannot be empty.';
+      return;
+    }
+    $('btnSaveToken').disabled = true;
+    $('authError').textContent = '';
+    try {
+      const resp = await fetch('/v1/health', {
+        headers: { 'Authorization': 'Bearer ' + tok },
+      });
+      if (resp.status === 401) {
+        $('authError').textContent = 'Unauthorized (401). Check your local.token value.';
+        return;
+      }
+      if (!resp.ok) {
+        $('authError').textContent = 'Health check failed (HTTP ' + resp.status + ').';
+        return;
+      }
+      const health = await resp.json();
+      state.token = tok;
+      localStorage.setItem(TOKEN_KEY, tok);
+      state.health = health;
+      state.localNode = health.node_id || '';
+      closeAuthModal();
+      renderHeader();
+      await refreshAll();
+      const bootRoute = parseDeepLink() || state.pendingRoute;
+      state.pendingRoute = null;
+      if (bootRoute) {
+        applyRoute(bootRoute, { normalizeUrl: true });
+      }
+      startTimers();
+      connectSSE();
+      showToast('Connected to ' + (state.localNode || 'orchd'));
+    } catch (err) {
+      $('authError').textContent = 'Connection error: ' + err.message;
+    } finally {
+      $('btnSaveToken').disabled = false;
+    }
+  }
+
+  function renderHeader() {
+    const badge = $('localNodeBadge');
+    const node = state.localNode || 'unknown';
+    badge.className = 'badge ' + nodeBadgeClass(node);
+    const workers = state.health && typeof state.health.active_workers === 'number'
+      ? ` · ${state.health.active_workers} active` : '';
+    const warm = state.health && state.health.acp_warm_sessions > 0
+      ? ` · ${state.health.acp_warm_sessions} warm ACP` : '';
+    const rc = state.health && state.health.remote_control;
+    const rcLabel = rc && rc.health && rc.health !== 'not_installed'
+      ? ` · RC:${rc.health}` : '';
+    badge.textContent = node + workers + warm + rcLabel;
+
+    const plBadge = $('peerListenersBadge');
+    if (plBadge) {
+      const listeners = state.health && Array.isArray(state.health.peer_listeners) ? state.health.peer_listeners : [];
+      const total = (state.health && typeof state.health.peer_listeners_total === 'number')
+        ? state.health.peer_listeners_total
+        : listeners.length;
+      const bound = (state.health && typeof state.health.peer_listeners_bound === 'number')
+        ? state.health.peer_listeners_bound
+        : listeners.filter((l) => l.state === 'bound').length;
+      if (total > 0) {
+        const hasErr = listeners.some((l) => l.state === 'error');
+        const tip = listeners.map((l) => `${l.addr}: ${l.state}${l.last_error ? ' (' + l.last_error + ')' : ''}`).join('\n');
+        plBadge.title = tip || 'mTLS peer listener status';
+        if (bound < total) {
+          plBadge.className = 'badge ' + (hasErr ? 'badge-status-failed' : 'badge-status-awaiting_approval');
+          plBadge.textContent = `peer ${bound}/${total} ${hasErr ? 'error' : 'pending'}`;
+        } else {
+          plBadge.className = 'badge badge-status-online';
+          plBadge.textContent = `peer ${bound}/${total}`;
+        }
+      } else {
+        plBadge.className = 'badge hidden';
+        plBadge.textContent = '';
+        plBadge.title = '';
+      }
+    }
+
+    renderNodeFilters();
+
+    const peersBar = $('peersBar');
+    let peersHtml = '';
+    if (state.peers && state.peers.length > 0) {
+      peersHtml = state.peers.map((p) => {
+        const st = p.status || 'unknown';
+        const prc = p.health && p.health.remote_control && p.health.remote_control.health && p.health.remote_control.health !== 'not_installed'
+          ? ` · RC:${p.health.remote_control.health}` : '';
+        return `<button class="badge ${nodeBadgeClass(p.node_id)}" data-peer-prompt="${escapeHtml(p.node_id)}" type="button" title="${escapeHtml(p.active_url || p.primary_url || '')} — click to prompt ${escapeHtml(p.node_id)}">${escapeHtml(p.node_id)}: ${escapeHtml(st + prc)}</button>`;
+      }).join('');
+    }
+    if (peersHtml === state.lastPeersHtml) return;
+    state.lastPeersHtml = peersHtml;
+    peersBar.innerHTML = peersHtml;
+    peersBar.querySelectorAll('[data-peer-prompt]').forEach((btn) => {
+      btn.addEventListener('click', () => openNewPromptModal({ node: btn.dataset.peerPrompt }));
+    });
+  }
+
+  function renderNodeFilters() {
+    const container = $('nodeFilters');
+    if (!container) return;
+    const nodes = [];
+    const seen = new Set();
+    const addNode = (raw) => {
+      const n = String(raw || '').trim();
+      const key = n.toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      nodes.push({ key, label: n });
+    };
+    if (state.localNode) addNode(state.localNode);
+    for (const p of state.peers) {
+      if (p && p.node_id) addNode(p.node_id);
+    }
+    for (const t of state.tasks) {
+      if (t && t.recipient_node) addNode(t.recipient_node);
+      if (t && t.sender_node) addNode(t.sender_node);
+    }
+    const sig = JSON.stringify([state.nodeFilter, nodes.map((x) => x.key)]);
+    if (sig === state.lastNodeFiltersSig) return;
+    state.lastNodeFiltersSig = sig;
+    container.innerHTML =
+      `<button class="pill-btn${state.nodeFilter === 'all' ? ' active' : ''}" data-node="all" type="button">All Nodes</button>` +
+      nodes.map((n) => `<button class="pill-btn${state.nodeFilter === n.key ? ' active' : ''}" data-node="${escapeHtml(n.key)}" type="button">${escapeHtml(n.label)}</button>`).join('');
+  }
+
+  function filteredTasksList(list) {
+    const q = state.search.trim().toLowerCase();
+    return list.filter((t) => {
+      const targetNode = (t.recipient_node || state.localNode || '').toLowerCase();
+      const senderNode = (t.sender_node || '').toLowerCase();
+      if (state.nodeFilter !== 'all' && targetNode !== state.nodeFilter && senderNode !== state.nodeFilter) {
+        return false;
+      }
+      if (state.statusFilter === 'active' && !ACTIVE_STATUSES.has(t.status)) return false;
+      if (state.statusFilter === 'completed' && t.status !== 'completed') return false;
+      if (state.statusFilter === 'failed' && !['failed', 'cancelled', 'timed_out'].includes(t.status)) return false;
+      if (q) {
+        const ws = extractTaskWorkspace(t);
+        const hay = `${t.task_id} ${t.capability} ${extractPromptText(t)} ${t.conversation_id} ${ws} ${t.sender_node} ${t.recipient_node}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function sessionTitleFor(convId) {
+    if (!convId) return '';
+    const s = state.sessions.find((x) => x.conversation_id === convId);
+    return s && s.title ? s.title : '';
+  }
+
+  function buildThreads() {
+    const byKey = new Map();
+    const chronological = state.tasks.slice().sort((a, b) => {
+      const da = a.created_at || '';
+      const db = b.created_at || '';
+      if (da !== db) return da < db ? -1 : 1;
+      return (a.task_id || '') < (b.task_id || '') ? -1 : 1;
+    });
+
+    for (const t of chronological) {
+      const key = t.conversation_id ? `conv:${t.conversation_id}` : `task:${t.task_id}`;
+      let grp = byKey.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          conversation_id: t.conversation_id || '',
+          turns: [],
+          latest: t,
+          hasActive: false,
+          workspace: '',
+          title: '',
+        };
+        byKey.set(key, grp);
+      }
+      grp.turns.push(t);
+      grp.latest = t;
+      if (ACTIVE_STATUSES.has(t.status)) grp.hasActive = true;
+      const ws = extractTaskWorkspace(t);
+      if (ws) grp.workspace = ws;
+      if (t.conversation_id && !grp.title) {
+        grp.title = sessionTitleFor(t.conversation_id);
+      }
+    }
+
+    const allThreads = Array.from(byKey.values());
+    allThreads.sort((a, b) => {
+      const ua = a.latest.updated_at || a.latest.created_at || '';
+      const ub = b.latest.updated_at || b.latest.created_at || '';
+      return ub.localeCompare(ua);
+    });
+
+    const q = state.search.trim().toLowerCase();
+    return {
+      totalCount: allThreads.length,
+      filtered: allThreads.filter((th) => {
+        const t = th.latest;
+        const targetNode = (t.recipient_node || state.localNode || '').toLowerCase();
+        const senderNode = (t.sender_node || '').toLowerCase();
+        if (state.nodeFilter !== 'all' && targetNode !== state.nodeFilter && senderNode !== state.nodeFilter) {
+          return false;
+        }
+        if (state.statusFilter === 'active' && !th.hasActive) return false;
+        if (state.statusFilter === 'completed' && th.latest.status !== 'completed') return false;
+        if (state.statusFilter === 'failed' && !['failed', 'cancelled', 'timed_out'].includes(th.latest.status)) return false;
+        if (q) {
+          const hay = `${th.conversation_id} ${th.title} ${th.workspace} ${t.capability} ${th.turns.map((x) => extractPromptText(x) + ' ' + x.task_id).join(' ')}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      }),
+    };
+  }
+
+  function renderSidebar() {
+    const threadData = buildThreads();
+    $('threadCount').textContent = String(threadData.totalCount);
+    $('taskCount').textContent = String(state.tasks.length);
+    $('sessionCount').textContent = String(state.sessions.length);
+
+    const listEl = $('sidebarList');
+    if (state.sidebarTab === 'sessions') {
+      const q = state.search.trim().toLowerCase();
+      const filteredSessions = state.sessions.filter((s) => {
+        if (!q) return true;
+        return `${s.title || ''} ${s.workspace || ''} ${s.conversation_id || ''} ${s.task_id || ''}`.toLowerCase().includes(q);
+      });
+      const sig = JSON.stringify([
+        'sessions',
+        state.search,
+        filteredSessions.map((s) => [s.conversation_id || '', s.status || '', s.updated_at || '', s.title || '', s.task_id || '', s.node_id || '', s.source || '']),
+      ]);
+      if (sig === state.lastSidebarSig) {
+        refreshRelativeTimes(listEl);
+        return;
+      }
+      state.lastSidebarSig = sig;
+      if (!filteredSessions.length) {
+        listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text-dim);font-size:12px;">No matching sessions.</div>';
+        return;
+      }
+      listEl.innerHTML = filteredSessions.map((s) => {
+        const node = s.node_id || state.localNode || 'local';
+        const title = s.title || s.workspace || s.conversation_id;
+        return `
+          <button class="task-item" type="button" data-sess-conv="${escapeHtml(s.conversation_id || '')}" data-sess-ws="${escapeHtml(s.workspace || '')}" data-sess-node="${escapeHtml(node)}">
+            <div class="task-item-top">
+              <div class="task-item-badges">
+                <span class="badge ${nodeBadgeClass(node)}">${escapeHtml(node)}</span>
+                ${statusBadgeHtml(s.status || 'idle')}
+                <span class="badge badge-cap">${escapeHtml(s.source || '')}</span>
+              </div>
+              <span class="tl-time" data-rel-iso="${escapeHtml(s.updated_at || '')}">${escapeHtml(formatRelTime(s.updated_at))}</span>
+            </div>
+            <div class="task-item-title">${escapeHtml(title)}</div>
+            <div class="task-item-meta">
+              <span>${escapeHtml((s.conversation_id || '').slice(0, 12))}</span>
+              <span>${escapeHtml(s.task_id || 'click to prompt')}</span>
+            </div>
+          </button>`;
+      }).join('');
+      listEl.querySelectorAll('[data-sess-conv]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cid = btn.dataset.sessConv;
+          const ws = btn.dataset.sessWs;
+          const node = btn.dataset.sessNode;
+          const hasTasks = cid && state.tasks.some((t) => t.conversation_id === cid);
+          if (hasTasks) {
+            selectThread(cid);
+          } else {
+            openNewPromptModal({ node, workspace: ws, convId: cid });
+          }
+        });
+      });
+      return;
+    }
+
+    if (state.sidebarTab === 'threads') {
+      const items = threadData.filtered;
+      const sig = JSON.stringify([
+        'threads',
+        state.nodeFilter,
+        state.statusFilter,
+        state.search,
+        state.viewMode,
+        state.selectedConvId || '',
+        state.selectedTaskId || '',
+        items.map((th) => [th.key, th.latest.task_id, th.latest.status, th.latest.updated_at || th.latest.created_at || '', th.turns.length, th.title || '', th.workspace || '']),
+      ]);
+      if (sig === state.lastSidebarSig) {
+        refreshRelativeTimes(listEl);
+        return;
+      }
+      state.lastSidebarSig = sig;
+      if (!items.length) {
+        listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text-dim);font-size:12px;">No matching threads.</div>';
+        return;
+      }
+      listEl.innerHTML = items.map((th) => {
+        const t = th.latest;
+        const targetNode = t.recipient_node || state.localNode || 'local';
+        const senderNode = t.sender_node || '';
+        const routeLabel = (senderNode && senderNode !== targetNode) ? `${senderNode} → ${targetNode}` : targetNode;
+        const selected = (th.conversation_id && state.viewMode === 'thread' && state.selectedConvId === th.conversation_id)
+          || (!th.conversation_id && state.viewMode === 'task' && state.selectedTaskId === t.task_id)
+          ? ' selected' : '';
+        const heading = th.title || (th.workspace ? th.workspace.split('/').pop() : '') || `(${t.capability})`;
+        const snippet = extractPromptText(t) || `(${t.capability})`;
+        const turnBadge = th.conversation_id ? `<span class="badge badge-cap">${th.turns.length} turn${th.turns.length > 1 ? 's' : ''}</span>` : '';
+        const tsIso = t.updated_at || t.created_at || '';
+        return `
+          <button class="task-item${selected}" type="button" data-thread-conv="${escapeHtml(th.conversation_id)}" data-thread-task="${escapeHtml(t.task_id)}">
+            <div class="task-item-top">
+              <div class="task-item-badges">
+                <span class="badge ${nodeBadgeClass(targetNode)}">${escapeHtml(routeLabel)}</span>
+                ${statusBadgeHtml(t.status)}
+                ${turnBadge}
+              </div>
+              <span class="tl-time" data-rel-iso="${escapeHtml(tsIso)}">${escapeHtml(formatRelTime(tsIso))}</span>
+            </div>
+            <div class="task-item-title">${escapeHtml(heading)}</div>
+            <div class="task-item-desc">${escapeHtml(snippet)}</div>
+            <div class="task-item-meta">
+              <span>${escapeHtml(th.conversation_id ? th.conversation_id.slice(0, 12) : t.capability)}</span>
+              <span>${escapeHtml(t.task_id)}</span>
+            </div>
+          </button>`;
+      }).join('');
+      listEl.querySelectorAll('[data-thread-task]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cid = btn.dataset.threadConv;
+          if (cid) selectThread(cid);
+          else selectTask(btn.dataset.threadTask);
+        });
+      });
+      return;
+    }
+
+    // Tasks tab
+    const items = filteredTasksList(state.tasks);
+    const sig = JSON.stringify([
+      'tasks',
+      state.nodeFilter,
+      state.statusFilter,
+      state.search,
+      state.viewMode,
+      state.selectedTaskId || '',
+      items.map((t) => [t.task_id, t.status, t.updated_at || t.created_at || '', t.conversation_id || '', t.capability || '']),
+    ]);
+    if (sig === state.lastSidebarSig) {
+      refreshRelativeTimes(listEl);
+      return;
+    }
+    state.lastSidebarSig = sig;
+    if (!items.length) {
+      listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text-dim);font-size:12px;">No matching tasks.</div>';
+      return;
+    }
+    listEl.innerHTML = items.map((t) => {
+      const targetNode = t.recipient_node || state.localNode || 'local';
+      const senderNode = t.sender_node || '';
+      const routeLabel = (senderNode && senderNode !== targetNode) ? `${senderNode} → ${targetNode}` : targetNode;
+      const selected = state.viewMode === 'task' && t.task_id === state.selectedTaskId ? ' selected' : '';
+      const desc = extractPromptText(t) || `(${t.capability})`;
+      const tsIso = t.updated_at || t.created_at || '';
+      return `
+        <button class="task-item${selected}" type="button" data-task-id="${escapeHtml(t.task_id)}">
+          <div class="task-item-top">
+            <div class="task-item-badges">
+              <span class="badge ${nodeBadgeClass(targetNode)}">${escapeHtml(routeLabel)}</span>
+              ${statusBadgeHtml(t.status)}
+            </div>
+            <span class="tl-time" data-rel-iso="${escapeHtml(tsIso)}">${escapeHtml(formatRelTime(tsIso))}</span>
+          </div>
+          <div class="task-item-desc">${escapeHtml(desc)}</div>
+          <div class="task-item-meta">
+            <span>${escapeHtml(t.capability || '')}</span>
+            <span>${escapeHtml(t.task_id || '')}</span>
+          </div>
+        </button>`;
+    }).join('');
+    listEl.querySelectorAll('[data-task-id]').forEach((btn) => {
+      btn.addEventListener('click', () => selectTask(btn.dataset.taskId));
+    });
+  }
+
+  function updateSummaryStats() {
+    const total = $('statTotal');
+    if (!total) return;
+    total.textContent = String(state.tasks.length);
+    $('statRunning').textContent = String(state.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length);
+    $('statApproval').textContent = String(state.tasks.filter((t) => t.status === 'awaiting_approval').length);
+  }
+
+  function summarizeEvent(ev) {
+    const type = ev.event_type || 'event';
+    const p = ev.payload;
+    if (!p || typeof p !== 'object') return String(p ?? '');
+
+    if (type === 'model_fallback') {
+      const from = p.from_model || p.model || 'primary';
+      const to = p.to_model || p.next_model || 'fallback';
+      const reason = p.reason || p.error || '';
+      return `Fallback: ${from} -> ${to}${reason ? ' (' + reason + ')' : ''}`;
+    }
+    if (type === 'started') {
+      const parts = [];
+      if (p.handler) parts.push('handler=' + p.handler);
+      if (p.backend) parts.push('backend=' + p.backend);
+      if (p.model) parts.push('model=' + p.model);
+      if (p.capability) parts.push('cap=' + p.capability);
+      if (p.pid) parts.push('pid=' + p.pid);
+      return parts.join(' · ');
+    }
+    if (type === 'acp_permission') {
+      const decision = p.allowed ? 'allowed' : 'denied';
+      const parts = [decision];
+      if (p.tool_kind) parts.push(`[${p.tool_kind}]`);
+      if (p.title) parts.push(p.title);
+      if (p.reason) parts.push(`— ${p.reason}`);
+      return parts.join(' ');
+    }
+    if (type === 'acp_session_reloaded') {
+      return `Session reloaded (${p.reason || 'reloaded'})`;
+    }
+    if (type === 'delegated') {
+      return `Delegated to ${p.recipient_node || 'peer'} via ${p.peer_url || ''} (remote: ${p.remote_status || ''})`;
+    }
+    if (type === 'agy_stdout' && typeof p.line === 'string') {
+      return p.line;
+    }
+    if (type === 'agy_event') {
+      if (p.update && typeof p.update === 'object') {
+        const u = p.update;
+        const subType = u.sessionUpdate || u.type || '';
+        const tc = (u.toolCall && typeof u.toolCall === 'object') ? u.toolCall : null;
+        const title = (tc && tc.title) || u.title || '';
+        const status = (tc && tc.status) || u.status || '';
+        const contentText = (u.content && typeof u.content === 'object' && typeof u.content.text === 'string')
+          ? u.content.text : (typeof u.text === 'string' ? u.text : '');
+        const parts = [];
+        if (subType) parts.push(`[${subType}]`);
+        if (title) parts.push(title);
+        if (status) parts.push(`(${status})`);
+        if (contentText) parts.push(contentText);
+        if (u.error) parts.push(`error: ${typeof u.error === 'string' ? u.error : JSON.stringify(u.error)}`);
+        if (parts.length) return parts.join(' ');
+      }
+      if (p.step_update && typeof p.step_update === 'object') {
+        const su = p.step_update;
+        const subType = su.step_type || p.type || '';
+        const tool = su.tool_name || su.tool || '';
+        const st = su.state || '';
+        const delta = su.text_delta || su.message || su.error || '';
+        const parts = [];
+        if (subType) parts.push(`[${subType}]`);
+        if (tool) parts.push(`tool: ${tool}`);
+        if (st) parts.push(`(${st})`);
+        if (delta) parts.push(typeof delta === 'string' ? delta : JSON.stringify(delta));
+        if (parts.length) return parts.join(' ');
+      }
+      const subType = p.type || p.event || '';
+      const tool = p.tool || p.tool_name || (p.tool_call && p.tool_call.name) || '';
+      const msg = p.text || p.message || p.delta || p.stopReason || p.status || (p.result && p.result.status) || '';
+      const parts = [];
+      if (subType) parts.push(`[${subType}]`);
+      if (tool) parts.push(`tool: ${tool}`);
+      if (msg) parts.push(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      if (parts.length) return parts.join(' ');
+    }
+    if (p.error) return 'Error: ' + p.error;
+    if (p.reason) return p.reason;
+    return JSON.stringify(p);
+  }
+
+  function eventDotClass(type) {
+    if (type === 'completed' || type === 'approval_granted') return 'ok';
+    if (type === 'model_fallback' || type === 'awaiting_approval') return 'warn';
+    if (type === 'failed' || type === 'timed_out' || type === 'approval_denied') return 'err';
+    if (type === 'cancelled') return 'muted';
+    return '';
+  }
+
+  function renderTimelineHtml(events) {
+    if (!events || events.length === 0) {
+      return '<div style="color:var(--text-dim);font-size:12.5px;">No events recorded yet.</div>';
+    }
+    return `<div class="timeline">${events.map((ev) => {
+      const sum = summarizeEvent(ev);
+      const rawJson = ev.payload ? JSON.stringify(ev.payload, null, 2) : '';
+      return `
+        <div class="tl-item">
+          <div class="tl-dot-col"><span class="tl-dot ${eventDotClass(ev.event_type)}"></span></div>
+          <div class="tl-content">
+            <div class="tl-head">
+              <span class="tl-type">${escapeHtml(ev.event_type)}</span>
+              <span class="tl-time" title="${escapeHtml(ev.created_at || '')}">${escapeHtml(formatClock(ev.created_at))}</span>
+            </div>
+            ${sum ? `<div class="tl-summary">${escapeHtml(sum)}</div>` : ''}
+            ${rawJson && rawJson !== '{}' ? `<details class="collapsible"><summary>Raw payload</summary><pre class="json-pre" style="margin-top:6px;">${escapeHtml(rawJson)}</pre></details>` : ''}
+          </div>
+        </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderTaskResponseHtml(t) {
+    const isActive = ACTIVE_STATUSES.has(t.status);
+    const isAwaiting = t.status === 'awaiting_approval';
+    const resultText = extractResultText(t.result);
+    const hasResultObj = isNonEmptyObject(t.result);
+    const showRaw = state.rawResultTasks.has(t.task_id);
+    const liveHtml = renderLiveFragmentsHtml(t.task_id, isActive);
+
+    let html = '';
+    if (t.error_text) {
+      html += `<div class="error-box">${escapeHtml(t.error_text)}</div>`;
+    }
+    if (resultText && !showRaw) {
+      html += `<div class="md-body" style="margin-top:${t.error_text ? '12px' : '0'}">${renderMarkdown(resultText)}</div>`;
+    } else if (hasResultObj && showRaw) {
+      html += `<pre class="json-pre" style="margin-top:${t.error_text ? '12px' : '0'}">${escapeHtml(JSON.stringify(t.result, null, 2))}</pre>`;
+    } else if (isActive && !t.error_text) {
+      html += `<div data-live-slot="${escapeHtml(t.task_id)}" style="margin-top:6px;">${liveHtml || `<div class="running-placeholder"><span class="spinner spinner-lg"></span><span>${isAwaiting ? 'Waiting for local approval…' : 'Worker is executing live…'}</span></div>`}</div>`;
+    } else if (hasResultObj) {
+      html += `<pre class="json-pre" style="margin-top:${t.error_text ? '12px' : '0'}">${escapeHtml(JSON.stringify(t.result, null, 2))}</pre>`;
+    } else if (liveHtml) {
+      html += `<div data-live-slot="${escapeHtml(t.task_id)}">${liveHtml}</div>`;
+    } else if (!t.error_text) {
+      html += `<div style="color:var(--text-dim);font-size:13px;">No response payload recorded.</div>`;
+    }
+    return html;
+  }
+
+  function nodeChoices() {
+    const out = [];
+    if (state.localNode) out.push(state.localNode);
+    for (const p of state.peers) {
+      if (p.enabled && p.node_id && !out.includes(p.node_id)) {
+        out.push(p.node_id);
+      }
+    }
+    if (!out.length) out.push('local');
+    return out;
+  }
+
+  function buildComposerHtml(composerKey, defaultNode, defaultCap, workspace, convId, activeTask) {
+    const draft = state.composerDrafts[composerKey] || '';
+    const chosenNode = state.composerNode[composerKey] || defaultNode || state.localNode || 'local';
+    const chosenCap = state.composerCap[composerKey] || defaultCap || 'project.analyze';
+    const nodes = nodeChoices();
+    const caps = [chosenCap, 'project.analyze', 'project.implement'].filter((v, i, a) => v && a.indexOf(v) === i);
+
+    const activeRow = activeTask ? `
+      <button class="btn btn-accent btn-sm" id="btnSteerActive" type="button" title="Send text above as mid-turn steering context to running task">Steer Active</button>
+      <button class="btn btn-danger btn-sm" id="btnCancelActive" type="button">Cancel Turn</button>
+    ` : '';
+
+    return `
+      <div class="composer-bar" id="composerBar" data-composer-key="${escapeHtml(composerKey)}">
+        <div class="composer-controls">
+          <select class="field-select" id="compNode" aria-label="Target Node">
+            ${nodes.map((n) => `<option value="${escapeHtml(n)}"${n === chosenNode ? ' selected' : ''}>node: ${escapeHtml(n)}</option>`).join('')}
+          </select>
+          <select class="field-select" id="compCap" aria-label="Capability">
+            ${caps.map((c) => `<option value="${escapeHtml(c)}"${c === chosenCap ? ' selected' : ''}>${escapeHtml(c)}</option>`).join('')}
+          </select>
+          <span class="badge badge-cap" title="Workspace">${escapeHtml(workspace || '(workspace required)')}</span>
+          ${convId ? `<span class="badge badge-cap" title="Conversation ID">conv: ${escapeHtml(convId.slice(0, 12))}</span>` : ''}
+          ${activeRow}
+        </div>
+        <div class="composer-input-row">
+          <textarea class="composer-textarea" id="compText" placeholder="${activeTask ? 'Queue next message or click Steer Active (Ctrl+Enter to send)...' : 'Reply in this conversation... (Ctrl+Enter to send)'}">${escapeHtml(draft)}</textarea>
+          <div class="composer-btns">
+            <button class="btn btn-primary" id="compSend" type="button" ${state.composerSending ? 'disabled' : ''}>Send</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindComposerHandlers(composerKey, workspace, convId, activeTask) {
+    const txt = $('compText');
+    const nodeSel = $('compNode');
+    const capSel = $('compCap');
+    const sendBtn = $('compSend');
+    if (!txt || !sendBtn) return;
+
+    txt.addEventListener('input', () => {
+      state.composerDrafts[composerKey] = txt.value;
+    });
+    nodeSel.addEventListener('change', () => {
+      state.composerNode[composerKey] = nodeSel.value;
+    });
+    capSel.addEventListener('change', () => {
+      state.composerCap[composerKey] = capSel.value;
+    });
+
+    const submitReply = async () => {
+      const bodyText = txt.value.trim();
+      if (!bodyText) {
+        showToast('Enter a prompt first');
+        return;
+      }
+      if (!workspace) {
+        openNewPromptModal({ node: nodeSel.value, convId, prompt: bodyText });
+        return;
+      }
+      state.composerSending = true;
+      sendBtn.disabled = true;
+      try {
+        const data = await submitPromptTask({
+          node: nodeSel.value,
+          cap: capSel.value,
+          workspace,
+          convId,
+          prompt: bodyText,
+        });
+        state.composerDrafts[composerKey] = '';
+        txt.value = '';
+        const newTask = data && data.task;
+        if (newTask) {
+          upsertLocalTask(newTask);
+          await loadTasks();
+          if (newTask.conversation_id) {
+            selectThread(newTask.conversation_id);
+          } else {
+            selectTask(newTask.task_id);
+          }
+        }
+      } catch (err) {
+        showToast('Send failed: ' + err.message);
+      } finally {
+        state.composerSending = false;
+        if ($('compSend')) $('compSend').disabled = false;
+      }
+    };
+
+    sendBtn.addEventListener('click', submitReply);
+    txt.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        submitReply();
+      }
+    });
+
+    const steerBtn = $('btnSteerActive');
+    if (steerBtn && activeTask) {
+      steerBtn.addEventListener('click', async () => {
+        const msg = txt.value.trim();
+        if (!msg) {
+          showToast('Type steering context first');
+          return;
+        }
+        try {
+          await apiFetch(`/v1/tasks/${encodeURIComponent(activeTask.task_id)}/context`, {
+            method: 'POST',
+            body: JSON.stringify({ message: msg, prompt: msg }),
+          });
+          state.composerDrafts[composerKey] = '';
+          txt.value = '';
+          showToast('Steering context sent to ' + activeTask.task_id);
+          loadTaskDetail(activeTask.task_id);
+        } catch (err) {
+          showToast('Steer failed: ' + err.message);
+        }
+      });
+    }
+
+    const cancelBtn = $('btnCancelActive');
+    if (cancelBtn && activeTask) {
+      cancelBtn.addEventListener('click', () => cancelTask(activeTask.task_id));
+    }
+  }
+
+  function preserveScrollAndFocus(fn) {
+    const scroller = $('paneScrollContainer');
+    const prevTop = scroller ? scroller.scrollTop : 0;
+    const prevAtBottom = scroller ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 60) : false;
+
+    const compTxt = $('compText');
+    const hadFocus = compTxt && document.activeElement === compTxt;
+    const selStart = hadFocus ? compTxt.selectionStart : 0;
+    const selEnd = hadFocus ? compTxt.selectionEnd : 0;
+
+    fn();
+
+    const newScroller = $('paneScrollContainer');
+    if (newScroller) {
+      if (prevAtBottom) newScroller.scrollTop = newScroller.scrollHeight;
+      else newScroller.scrollTop = prevTop;
+    }
+    const newTxt = $('compText');
+    if (hadFocus && newTxt) {
+      newTxt.focus();
+      try { newTxt.setSelectionRange(selStart, selEnd); } catch {}
+    }
+  }
+
+  function resolveThread(convId) {
+    const existing = buildThreads().filtered.find((x) => x.conversation_id === convId);
+    if (existing) return existing;
+    const turns = state.tasks.filter((t) => t.conversation_id === convId).sort((a, b) => (a.created_at || '').localeCompare(b.created_at || ''));
+    const sess = state.sessions.find((s) => s.conversation_id === convId) || null;
+    if (turns.length) {
+      return {
+        conversation_id: convId,
+        turns,
+        latest: turns[turns.length - 1],
+        session: sess,
+        hasActive: turns.some((x) => ACTIVE_STATUSES.has(x.status)),
+        workspace: turns.map(extractTaskWorkspace).filter(Boolean).pop() || (sess ? normalizeSessionWorkspace(sess.workspace) : ''),
+        title: (sess && sess.title) || sessionTitleFor(convId),
+        node: (turns[turns.length - 1] && turns[turns.length - 1].recipient_node) || (sess && sess.node_id) || state.localNode || 'local',
+      };
+    }
+    const sessStatus = sess ? String(sess.status || '').toLowerCase() : '';
+    return {
+      conversation_id: convId,
+      turns: [],
+      latest: null,
+      session: sess,
+      hasActive: ACTIVE_STATUSES.has(sessStatus) || sessStatus.includes('running'),
+      workspace: sess ? normalizeSessionWorkspace(sess.workspace) : '',
+      title: sess && sess.title ? sess.title : '',
+      node: (sess && sess.node_id) || state.localNode || 'local',
+      sessionOnly: Boolean(sess),
+      missing: !sess,
+    };
+  }
+
+  function renderEmptyView() {
+    const pane = $('detailPane');
+    if (!pane) return;
+    pane.innerHTML = `
+      <div class="pane-scroll">
+        <div class="empty-state">
+          <h2>Multi-Node Live Cockpit</h2>
+          <p>Select a conversation thread or task on the left, or press <strong>+ New Prompt</strong> (<code>Ctrl+K</code>) to start a live ACP session on this node or a configured peer.</p>
+          <div class="stats-grid" id="summaryStats">
+            <div class="stat-card"><div class="stat-val" id="statTotal">0</div><div class="stat-lbl">Tasks</div></div>
+            <div class="stat-card"><div class="stat-val" id="statRunning">0</div><div class="stat-lbl">Active</div></div>
+            <div class="stat-card"><div class="stat-val" id="statApproval">0</div><div class="stat-lbl">Pending Approval</div></div>
+          </div>
+        </div>
+      </div>`;
+    updateSummaryStats();
+  }
+
+  function computeMainSignature() {
+    if (state.viewMode === 'thread' && state.selectedConvId) {
+      const th = resolveThread(state.selectedConvId);
+      if (!th) return '';
+      return JSON.stringify([
+        'thread',
+        th.conversation_id,
+        th.title || '',
+        th.workspace || '',
+        th.node || '',
+        Boolean(th.missing),
+        th.session ? [th.session.status || '', th.session.updated_at || '', th.session.source || ''] : null,
+        state.composerSending,
+        th.turns.map((t) => {
+          const det = state.taskDetails[t.task_id];
+          const ft = (det && det.task) || t;
+          const evs = (det && Array.isArray(det.events)) ? det.events : [];
+          return [
+            ft.task_id,
+            ft.status,
+            ft.updated_at || '',
+            ft.conversation_id || '',
+            ft.error_text || '',
+            evs.length,
+            evs.length ? (evs[0].id || 0) : 0,
+            (det && det.approval && det.approval.decision) || '',
+            (det && det.synced_from) || '',
+            state.rawResultTasks.has(ft.task_id),
+            ft.result || null,
+          ];
+        }),
+      ]);
+    }
+    if (state.viewMode === 'task' && state.selectedTaskId) {
+      const det = state.taskDetails[state.selectedTaskId];
+      if (!det || !det.task) {
+        return JSON.stringify(['task-loading', state.selectedTaskId]);
+      }
+      const t = det.task;
+      const evs = Array.isArray(det.events) ? det.events : [];
+      return JSON.stringify([
+        'task',
+        t.task_id,
+        t.status,
+        t.updated_at || '',
+        t.conversation_id || '',
+        t.error_text || '',
+        evs.length,
+        evs.length ? (evs[0].id || 0) : 0,
+        (det.approval && det.approval.decision) || '',
+        det.synced_from || '',
+        state.rawResultTasks.has(t.task_id),
+        state.composerSending,
+        t.result || null,
+      ]);
+    }
+    return '';
+  }
+
+  function renderMain(force = false) {
+    const mainSig = computeMainSignature();
+    if (!force && mainSig && mainSig === state.lastMainSig) {
+      refreshRelativeTimes($('detailPane'));
+      return;
+    }
+    if (!force && hasSelectionInDetailPane()) {
+      state.deferredMainRender = true;
+      return;
+    }
+    state.lastMainSig = mainSig;
+    state.deferredMainRender = false;
+    if (state.viewMode === 'thread' && state.selectedConvId) {
+      preserveScrollAndFocus(() => renderThreadView(state.selectedConvId));
+    } else if (state.viewMode === 'task' && state.selectedTaskId) {
+      preserveScrollAndFocus(() => renderTaskView(state.selectedTaskId));
+    } else if (state.viewMode === 'empty') {
+      renderEmptyView();
+    }
+  }
+
+  function renderThreadView(convId) {
+    const pane = $('detailPane');
+    const th = resolveThread(convId);
+    if (!th) return;
+
+    const turnsHtml = th.turns.length > 0 ? th.turns.map((t, idx) => {
+      const det = state.taskDetails[t.task_id];
+      const fullTask = (det && det.task) || t;
+      const events = (det && det.events) || [];
+      const approval = det && det.approval;
+      const targetNode = fullTask.recipient_node || state.localNode || 'local';
+      const senderNode = fullTask.sender_node || '';
+      const routeLabel = (senderNode && senderNode !== targetNode) ? `${senderNode} → ${targetNode}` : targetNode;
+      const isAwaiting = fullTask.status === 'awaiting_approval';
+      const resultText = extractResultText(fullTask.result);
+      const hasResultObj = isNonEmptyObject(fullTask.result);
+      const showRaw = state.rawResultTasks.has(fullTask.task_id);
+      const promptText = extractPromptText(fullTask) || `(${fullTask.capability})`;
+
+      const approvalHtml = isAwaiting ? `
+        <div class="approval-banner" style="margin:10px 14px 0;border-radius:8px;">
+          <div><strong>Approval Required:</strong> ${escapeHtml((approval && approval.reason) || 'Requires local approval.')}</div>
+          <div class="detail-actions">
+            <button class="btn btn-primary btn-sm" data-approve="${escapeHtml(fullTask.task_id)}" type="button">Approve &amp; Run</button>
+            <button class="btn btn-danger btn-sm" data-deny="${escapeHtml(fullTask.task_id)}" type="button">Deny</button>
+          </div>
+        </div>` : '';
+
+      return `
+        <section class="turn-card">
+          <div class="turn-prompt">
+            <div class="turn-meta">
+              <div class="detail-badges">
+                <span class="badge badge-cap">Turn ${idx + 1}</span>
+                <span class="badge ${nodeBadgeClass(targetNode)}">${escapeHtml(routeLabel)}</span>
+                ${statusBadgeHtml(fullTask.status)}
+                <span class="badge badge-cap">${escapeHtml(fullTask.capability)}</span>
+              </div>
+              <div class="detail-actions">
+                <span class="tl-time" data-rel-iso="${escapeHtml(fullTask.created_at || '')}">${escapeHtml(formatRelTime(fullTask.created_at))}</span>
+                ${hasResultObj && resultText ? `<button class="btn btn-sm" data-toggle-raw="${escapeHtml(fullTask.task_id)}" type="button">${showRaw ? 'Rendered' : 'Raw JSON'}</button>` : ''}
+                <button class="btn btn-sm" data-inspect-task="${escapeHtml(fullTask.task_id)}" type="button">Inspect</button>
+              </div>
+            </div>
+            <div class="prompt-box">${escapeHtml(promptText)}</div>
+          </div>
+          ${approvalHtml}
+          <div class="turn-response">
+            ${renderTaskResponseHtml(fullTask)}
+            <details class="collapsible">
+              <summary>Steps &amp; Event Timeline (${events.length})</summary>
+              <div style="margin-top:8px;">${renderTimelineHtml(events)}</div>
+            </details>
+          </div>
+        </section>`;
+    }).join('') : `
+      <section class="card">
+        <div class="card-header">
+          <span>${th.session ? 'Session Conversation (No orchd Tasks Yet)' : 'Conversation Thread'}</span>
+          <span>${escapeHtml((th.session && th.session.source) || 'deep link')}</span>
+        </div>
+        <div class="card-body">
+          <div style="color:var(--text-muted);font-size:13px;">
+            ${th.session
+              ? `Session <code>${escapeHtml(convId)}</code> is tracked in <strong>${escapeHtml(th.session.source || 'sessions')}</strong> (status: <code>${escapeHtml(th.session.status || 'idle')}</code>${th.session.updated_at ? `, updated <span data-rel-iso="${escapeHtml(th.session.updated_at)}">${escapeHtml(formatRelTime(th.session.updated_at))}</span>` : ''}) with no orchd tasks recorded yet. Use the composer below to send a prompt into this conversation.`
+              : `No orchd tasks found yet for conversation <code>${escapeHtml(convId)}</code>. If it is still loading or only exists on disk, you can refresh or send a prompt below to resume it.`}
+          </div>
+        </div>
+      </section>`;
+
+    const latest = th.latest;
+    const defaultNode = (latest && latest.recipient_node) || th.node || state.localNode || 'local';
+    const defaultCap = (latest && (latest.capability === 'project.implement' || latest.capability === 'project.analyze')) ? latest.capability : 'project.analyze';
+    const activeTask = th.turns.slice().reverse().find((x) => x.status === 'running' || x.status === 'queued' || x.status === 'waiting_context') || null;
+    const composerKey = 'thread:' + convId;
+
+    pane.innerHTML = `
+      <div class="pane-header">
+        <div class="detail-header">
+          <div class="detail-title-group">
+            <div class="detail-badges">
+              <span class="badge ${nodeBadgeClass(defaultNode)}">${escapeHtml(defaultNode)}</span>
+              ${th.hasActive ? '<span class="badge badge-status-running"><span class="spinner"></span>live</span>' : '<span class="badge badge-status-completed">idle</span>'}
+              <span class="badge badge-cap">${th.turns.length} turn${th.turns.length === 1 ? '' : 's'}</span>
+              <strong>${escapeHtml(th.title || convId)}</strong>
+            </div>
+            <div class="detail-meta-grid">
+              <span><strong>conv</strong>${escapeHtml(convId)}</span>
+              ${th.workspace ? `<span><strong>workspace</strong>${escapeHtml(th.workspace)}</span>` : ''}
+            </div>
+          </div>
+          <div class="detail-actions">
+            <button class="btn btn-sm" id="btnCopyThreadLink" type="button" title="Copy direct link to this thread">Copy link</button>
+            ${latest ? '<button class="btn btn-sm" id="btnThreadLatestTask" type="button">Latest Task Inspector</button>' : ''}
+          </div>
+        </div>
+      </div>
+      <div class="pane-scroll" id="paneScrollContainer">${turnsHtml}</div>
+      ${buildComposerHtml(composerKey, defaultNode, defaultCap, th.workspace, convId, activeTask)}
+    `;
+
+    const copyThreadBtn = $('btnCopyThreadLink');
+    if (copyThreadBtn) {
+      copyThreadBtn.addEventListener('click', () => copyTextToClipboard(buildDeepLinkUrl('thread', convId), 'Copied thread link'));
+    }
+    const latestBtn = $('btnThreadLatestTask');
+    if (latestBtn && latest) {
+      latestBtn.addEventListener('click', () => selectTask(latest.task_id));
+    }
+    pane.querySelectorAll('[data-inspect-task]').forEach((b) => {
+      b.addEventListener('click', () => selectTask(b.dataset.inspectTask));
+    });
+    pane.querySelectorAll('[data-toggle-raw]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const id = b.dataset.toggleRaw;
+        if (state.rawResultTasks.has(id)) state.rawResultTasks.delete(id);
+        else state.rawResultTasks.add(id);
+        renderMain(true);
+      });
+    });
+    pane.querySelectorAll('[data-approve]').forEach((b) => b.addEventListener('click', () => decideApproval(b.dataset.approve, 'approved')));
+    pane.querySelectorAll('[data-deny]').forEach((b) => b.addEventListener('click', () => decideApproval(b.dataset.deny, 'denied')));
+    bindComposerHandlers(composerKey, th.workspace, convId, activeTask);
+  }
+
+  function renderTaskView(taskId) {
+    const pane = $('detailPane');
+    const detail = state.taskDetails[taskId];
+    if (!detail || !detail.task) {
+      pane.innerHTML = `
+        <div class="pane-header">
+          <div class="detail-header">
+            <div class="detail-title-group">
+              <div class="detail-badges">
+                <span class="badge badge-status-running"><span class="spinner"></span>loading</span>
+                <strong>${escapeHtml(taskId)}</strong>
+              </div>
+              <div class="detail-meta-grid">
+                <span><strong>task</strong>${escapeHtml(taskId)}</span>
+              </div>
+            </div>
+            <div class="detail-actions">
+              <button class="btn btn-sm" id="btnCopyTaskLink" type="button" title="Copy direct link to this task">Copy link</button>
+            </div>
+          </div>
+        </div>
+        <div class="pane-scroll" id="paneScrollContainer">
+          <div class="running-placeholder"><span class="spinner spinner-lg"></span><span>Loading task <code>${escapeHtml(taskId)}</code>…</span></div>
+        </div>`;
+      const copyLoadingBtn = $('btnCopyTaskLink');
+      if (copyLoadingBtn) {
+        copyLoadingBtn.addEventListener('click', () => copyTextToClipboard(buildDeepLinkUrl('task', taskId), 'Copied task link'));
+      }
+      return;
+    }
+
+    const t = detail.task;
+    const events = Array.isArray(detail.events) ? detail.events : [];
+    const approval = detail.approval || null;
+    const targetNode = t.recipient_node || state.localNode || 'local';
+    const senderNode = t.sender_node || '';
+    const routeLabel = (senderNode && senderNode !== targetNode) ? `${senderNode} → ${targetNode}` : targetNode;
+    const isActive = ACTIVE_STATUSES.has(t.status);
+    const isRunning = t.status === 'running' || t.status === 'queued' || t.status === 'waiting_context';
+    const isAwaiting = t.status === 'awaiting_approval';
+
+    const resultText = extractResultText(t.result);
+    const hasResultObj = isNonEmptyObject(t.result);
+    const hasContextObj = isNonEmptyObject(t.context);
+    const showRaw = state.rawResultTasks.has(t.task_id);
+    const ws = extractTaskWorkspace(t);
+    const promptText = extractPromptText(t) || '(No text description provided)';
+
+    const actionsHtml = [
+      `<button class="btn btn-sm" id="btnCopyTaskLink" type="button" title="Copy direct link to this task">Copy link</button>`,
+    ];
+    if (t.conversation_id) {
+      actionsHtml.push(`<button class="btn btn-accent btn-sm" id="btnOpenThread" type="button">Open Thread</button>`);
+    }
+    if (isAwaiting) {
+      actionsHtml.push(`<button class="btn btn-primary btn-sm" id="btnApprove" type="button">Approve</button>`);
+      actionsHtml.push(`<button class="btn btn-danger btn-sm" id="btnDeny" type="button">Deny</button>`);
+    }
+    if (isRunning || isAwaiting) {
+      actionsHtml.push(`<button class="btn btn-danger btn-sm" id="btnCancel" type="button">Cancel</button>`);
+    }
+    if (isActive) {
+      actionsHtml.push(`<span class="badge badge-status-running"><span class="spinner"></span>live</span>`);
+    }
+
+    const approvalBannerHtml = (isAwaiting || (approval && approval.decision === 'pending')) ? `
+      <div class="approval-banner">
+        <div>
+          <strong>Approval Required:</strong> ${escapeHtml((approval && approval.reason) || 'This task requires explicit local approval before execution.')}
+        </div>
+        <div class="detail-actions">
+          <button class="btn btn-primary btn-sm" id="btnBannerApprove" type="button">Approve &amp; Run</button>
+          <button class="btn btn-danger btn-sm" id="btnBannerDeny" type="button">Deny</button>
+        </div>
+      </div>` : '';
+
+    const canCompose = Boolean(t.conversation_id || ws);
+    const composerKey = 'task:' + t.task_id;
+    const defaultCap = (t.capability === 'project.implement' || t.capability === 'project.analyze') ? t.capability : 'project.analyze';
+
+    pane.innerHTML = `
+      <div class="pane-header">
+        <div class="detail-header">
+          <div class="detail-title-group">
+            <div class="detail-badges">
+              ${statusBadgeHtml(t.status)}
+              <span class="badge ${nodeBadgeClass(targetNode)}">${escapeHtml(routeLabel)}</span>
+              <span class="badge badge-cap">${escapeHtml(t.capability || '')}</span>
+              ${detail.synced_from ? `<span class="badge badge-cap" title="Synced live from peer">synced</span>` : ''}
+            </div>
+            <div class="detail-meta-grid">
+              <span><strong>task</strong>${escapeHtml(t.task_id)}</span>
+              ${t.conversation_id ? `<span><strong>conv</strong>${escapeHtml(t.conversation_id)}</span>` : ''}
+              ${t.trace_id ? `<span><strong>trace</strong>${escapeHtml(t.trace_id)}</span>` : ''}
+              <span><strong>created</strong><span data-rel-iso="${escapeHtml(t.created_at || '')}">${escapeHtml(formatRelTime(t.created_at))}</span></span>
+              <span><strong>updated</strong><span data-rel-iso="${escapeHtml(t.updated_at || '')}">${escapeHtml(formatRelTime(t.updated_at))}</span></span>
+            </div>
+          </div>
+          <div class="detail-actions">${actionsHtml.join('')}</div>
+        </div>
+      </div>
+
+      <div class="pane-scroll" id="paneScrollContainer">
+        ${approvalBannerHtml}
+
+        <section class="card">
+          <div class="card-header">
+            <span>Orchestrator Prompt / Message</span>
+            <span>${escapeHtml(senderNode || state.localNode || '')}</span>
+          </div>
+          <div class="card-body">
+            <div class="prompt-box">${escapeHtml(promptText)}</div>
+            ${hasContextObj ? `
+              <details class="collapsible">
+                <summary>Task Context JSON</summary>
+                <pre class="json-pre" style="margin-top:8px;">${escapeHtml(JSON.stringify(t.context, null, 2))}</pre>
+              </details>` : ''}
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <span>Worker Response</span>
+            ${hasResultObj && resultText ? `<button class="btn btn-sm" id="btnToggleRaw" type="button">${showRaw ? 'Rendered View' : 'Raw JSON'}</button>` : ''}
+          </div>
+          <div class="card-body">${renderTaskResponseHtml(t)}</div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <span>Live Step &amp; Event Timeline (${events.length})</span>
+            <span>${isActive ? 'streaming live' : t.status}</span>
+          </div>
+          <div class="card-body">${renderTimelineHtml(events)}</div>
+        </section>
+      </div>
+      ${canCompose ? buildComposerHtml(composerKey, targetNode, defaultCap, ws, t.conversation_id || '', isRunning ? t : null) : ''}
+    `;
+
+    const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+    bind('btnCopyTaskLink', () => copyTextToClipboard(buildDeepLinkUrl('task', t.task_id), 'Copied task link'));
+    bind('btnOpenThread', () => selectThread(t.conversation_id));
+    bind('btnApprove', () => decideApproval(t.task_id, 'approved'));
+    bind('btnBannerApprove', () => decideApproval(t.task_id, 'approved'));
+    bind('btnDeny', () => decideApproval(t.task_id, 'denied'));
+    bind('btnBannerDeny', () => decideApproval(t.task_id, 'denied'));
+    bind('btnCancel', () => cancelTask(t.task_id));
+    bind('btnToggleRaw', () => {
+      if (state.rawResultTasks.has(t.task_id)) state.rawResultTasks.delete(t.task_id);
+      else state.rawResultTasks.add(t.task_id);
+      renderMain(true);
+    });
+    if (canCompose) {
+      bindComposerHandlers(composerKey, ws, t.conversation_id || '', isRunning ? t : null);
+    }
+  }
+
+  function upsertLocalTask(task) {
+    if (!task || !task.task_id) return;
+    const idx = state.tasks.findIndex((x) => x.task_id === task.task_id);
+    if (idx >= 0) state.tasks[idx] = task;
+    else state.tasks.unshift(task);
+    state.knownStatuses[task.task_id] = task.status;
+  }
+
+  async function submitPromptTask({ node, cap, workspace, convId, prompt }) {
+    const ctx = { workspace };
+    if (convId) ctx.conversation_id = convId;
+    if (prompt) ctx.prompt = prompt;
+    if (cap === 'filesystem.read' || cap === 'git.status') {
+      ctx.path = workspace;
+    }
+    const payload = {
+      recipient_node: node,
+      capability: cap,
+      description: prompt,
+      context: ctx,
+    };
+    const resp = await fetch('/v1/tasks', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + state.token,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const text = await resp.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = { raw: text }; }
+    if (!resp.ok) {
+      throw new Error((data && data.error) || ('HTTP ' + resp.status));
+    }
+    return data;
+  }
+
+  async function decideApproval(taskId, decision) {
+    try {
+      await apiFetch(`/v1/tasks/${encodeURIComponent(taskId)}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, reason: 'via local web UI' }),
+      });
+      showToast(decision === 'approved' ? 'Task approved' : 'Task denied');
+      await loadTasks();
+      await loadTaskDetail(taskId);
+    } catch (err) {
+      showToast('Approval failed: ' + err.message);
+    }
+  }
+
+  async function cancelTask(taskId) {
+    try {
+      await apiFetch(`/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      showToast('Cancel requested');
+      await loadTasks();
+      await loadTaskDetail(taskId);
+    } catch (err) {
+      showToast('Cancel failed: ' + err.message);
+    }
+  }
+
+  async function loadHealth() {
+    try {
+      const h = await apiFetch('/v1/health');
+      state.health = h;
+      state.localNode = h.node_id || state.localNode;
+      renderHeader();
+    } catch {}
+  }
+
+  async function loadPeers() {
+    try {
+      const p = await apiFetch('/v1/peers');
+      state.peers = Array.isArray(p.peers) ? p.peers : [];
+      renderHeader();
+    } catch {}
+  }
+
+  async function loadTasks() {
+    try {
+      const data = await apiFetch('/v1/tasks?limit=150');
+      const incoming = Array.isArray(data.tasks) ? data.tasks : [];
+      for (const t of incoming) {
+        const prev = state.knownStatuses[t.task_id];
+        if (prev) maybeNotifyTaskTransition(t, prev);
+        state.knownStatuses[t.task_id] = t.status;
+      }
+      state.tasks = incoming;
+      renderNodeFilters();
+      renderSidebar();
+      updateSummaryStats();
+    } catch {}
+  }
+
+  async function loadSessions() {
+    try {
+      const data = await apiFetch('/v1/sessions?limit=60');
+      state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      renderSidebar();
+    } catch {}
+  }
+
+  async function loadCapabilitiesForNode(nodeId) {
+    const target = nodeId || state.localNode || 'local';
+    try {
+      const path = target === state.localNode
+        ? '/v1/capabilities'
+        : `/v1/peers/${encodeURIComponent(target)}/capabilities`;
+      const data = await apiFetch(path);
+      const list = Array.isArray(data.capabilities) ? data.capabilities : [];
+      state.capsByNode[target] = list.filter((c) => c.available && c.name !== 'approval.grant');
+    } catch {
+      state.capsByNode[target] = [
+        { name: 'project.analyze', description: 'Analyze codebase (read-only)', handler: 'agy' },
+        { name: 'project.implement', description: 'Implement changes (requires approval)', handler: 'agy', requires_approval: true },
+        { name: 'git.status', description: 'Git repository status', handler: 'native' },
+      ];
+    }
+    return state.capsByNode[target];
+  }
+
+  async function loadTaskDetail(taskId, skipRenderIfUnchanged = false) {
+    if (!taskId) return;
+    try {
+      const data = await apiFetch(`/v1/tasks/${encodeURIComponent(taskId)}`);
+      state.taskDetails[taskId] = data;
+      if (data.task) upsertLocalTask(data.task);
+      hydrateLiveBufferFromDetail(data);
+      if (state.viewMode === 'task' && state.selectedTaskId === taskId) {
+        renderMain(!skipRenderIfUnchanged);
+      }
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        showToast('Failed to load task: ' + err.message);
+      }
+    }
+  }
+
+  async function loadThreadDetails(convId, skipRenderIfUnchanged = false) {
+    let turns = state.tasks.filter((t) => t.conversation_id === convId);
+    if (!turns.length && !skipRenderIfUnchanged && !state.sessions.some((s) => s.conversation_id === convId)) {
+      await Promise.all([loadTasks(), loadSessions()]);
+      turns = state.tasks.filter((t) => t.conversation_id === convId);
+    }
+    await Promise.all(turns.slice(-6).map((t) =>
+      apiFetch(`/v1/tasks/${encodeURIComponent(t.task_id)}`).then((data) => {
+        state.taskDetails[t.task_id] = data;
+        if (data.task) upsertLocalTask(data.task);
+        hydrateLiveBufferFromDetail(data);
+      }).catch(() => {})
+    ));
+    if (state.viewMode === 'thread' && state.selectedConvId === convId) {
+      renderMain(!skipRenderIfUnchanged);
+    }
+  }
+
+  function applySidebarTabUI(tab) {
+    state.sidebarTab = tab;
+    $('tabThreads').classList.toggle('active', tab === 'threads');
+    $('tabTasks').classList.toggle('active', tab === 'tasks');
+    $('tabSessions').classList.toggle('active', tab === 'sessions');
+  }
+
+  function selectThread(convId, opts = {}) {
+    if (!convId) return;
+    const { syncUrl = true, replaceUrl = false, switchTab = false } = opts;
+    if (switchTab) applySidebarTabUI('threads');
+    state.viewMode = 'thread';
+    state.selectedConvId = convId;
+    if (syncUrl && !state.applyingRoute) {
+      syncUrlForRoute('thread', convId, { replace: replaceUrl });
+    }
+    renderSidebar();
+    renderMain(true);
+    loadThreadDetails(convId);
+  }
+
+  function selectTask(taskId, opts = {}) {
+    if (!taskId) return;
+    const { syncUrl = true, replaceUrl = false, switchTab = false } = opts;
+    if (switchTab) applySidebarTabUI('tasks');
+    state.viewMode = 'task';
+    state.selectedTaskId = taskId;
+    if (syncUrl && !state.applyingRoute) {
+      syncUrlForRoute('task', taskId, { replace: replaceUrl });
+    }
+    renderSidebar();
+    renderMain(true);
+    loadTaskDetail(taskId);
+  }
+
+  function applyRoute(route, opts = {}) {
+    const { normalizeUrl = false } = opts;
+    if (!route) {
+      if (state.viewMode !== 'empty') {
+        state.viewMode = 'empty';
+        state.selectedConvId = null;
+        state.selectedTaskId = null;
+        state.lastMainSig = '';
+        renderSidebar();
+        renderMain(true);
+      }
+      return false;
+    }
+    if (!state.token) {
+      state.pendingRoute = route;
+      return false;
+    }
+    if (route.kind === 'thread') {
+      if (normalizeUrl) syncUrlForRoute('thread', route.id, { replace: true });
+      if (state.viewMode === 'thread' && state.selectedConvId === route.id && state.sidebarTab === 'threads') {
+        return true;
+      }
+      state.applyingRoute = true;
+      try {
+        selectThread(route.id, { syncUrl: false, switchTab: true });
+      } finally {
+        state.applyingRoute = false;
+      }
+      return true;
+    }
+    if (route.kind === 'task') {
+      if (normalizeUrl) syncUrlForRoute('task', route.id, { replace: true });
+      if (state.viewMode === 'task' && state.selectedTaskId === route.id && state.sidebarTab === 'tasks') {
+        return true;
+      }
+      state.applyingRoute = true;
+      try {
+        selectTask(route.id, { syncUrl: false, switchTab: true });
+      } finally {
+        state.applyingRoute = false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function applyRouteFromUrl() {
+    const route = parseDeepLink();
+    if (!state.token) {
+      state.pendingRoute = route;
+      return;
+    }
+    applyRoute(route, { normalizeUrl: Boolean(route) });
+  }
+
+  // New Prompt modal
+  function recentWorkspaces() {
+    const seen = new Set();
+    for (const t of state.tasks) {
+      const ws = extractTaskWorkspace(t);
+      if (ws) seen.add(ws);
+    }
+    for (const s of state.sessions) {
+      if (s.workspace && !s.workspace.startsWith('[')) seen.add(s.workspace);
+    }
+    return Array.from(seen).slice(0, 20);
+  }
+
+  async function populateModalCaps(nodeId, preferredCap = 'project.analyze') {
+    const sel = $('npCap');
+    const caps = await loadCapabilitiesForNode(nodeId);
+    sel.innerHTML = caps.map((c) => {
+      const badge = c.requires_approval ? ' [approval]' : '';
+      return `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name + badge)}</option>`;
+    }).join('');
+    if (caps.some((c) => c.name === preferredCap)) {
+      sel.value = preferredCap;
+    }
+    updateModalWorkspaceLabel();
+  }
+
+  function updateModalWorkspaceLabel() {
+    const cap = $('npCap').value || '';
+    $('npWorkspaceLabel').textContent = cap === 'filesystem.read' ? 'File or Directory Path' : 'Workspace Directory';
+  }
+
+  async function openNewPromptModal(opts = {}) {
+    if (!state.token) {
+      openAuthModal('Connect first.');
+      return;
+    }
+    $('npError').textContent = '';
+    const nodes = nodeChoices();
+    const nodeSel = $('npNode');
+    nodeSel.innerHTML = nodes.map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+    const chosenNode = (opts.node && nodes.includes(opts.node)) ? opts.node : nodes[0];
+    nodeSel.value = chosenNode;
+
+    const wss = recentWorkspaces();
+    $('workspaceList').innerHTML = wss.map((w) => `<option value="${escapeHtml(w)}"></option>`).join('');
+    $('npWorkspace').value = opts.workspace || wss[0] || '';
+    $('npConvId').value = opts.convId || '';
+    $('npText').value = opts.prompt || '';
+
+    $('newPromptModal').classList.remove('hidden');
+    await populateModalCaps(chosenNode, opts.cap || 'project.analyze');
+    setTimeout(() => $('npText').focus(), 30);
+  }
+
+  function closeNewPromptModal() {
+    $('newPromptModal').classList.add('hidden');
+    $('npError').textContent = '';
+  }
+
+  async function handleNewPromptSubmit() {
+    const node = $('npNode').value;
+    const cap = $('npCap').value;
+    const ws = $('npWorkspace').value.trim();
+    const convId = $('npConvId').value.trim();
+    const prompt = $('npText').value.trim();
+
+    if (!cap) { $('npError').textContent = 'Capability is required.'; return; }
+    if (!ws) { $('npError').textContent = 'Workspace / path is required.'; return; }
+    if (!prompt && cap.startsWith('project.')) { $('npError').textContent = 'Prompt is required.'; return; }
+
+    $('btnNpSubmit').disabled = true;
+    $('npError').textContent = '';
+    try {
+      const data = await submitPromptTask({ node, cap, workspace: ws, convId, prompt });
+      closeNewPromptModal();
+      const created = data && data.task;
+      if (created) {
+        upsertLocalTask(created);
+        if (created.conversation_id) {
+          selectThread(created.conversation_id);
+        } else {
+          selectTask(created.task_id);
+        }
+        showToast(`Submitted ${created.task_id} (${created.status})`);
+      }
+      await loadTasks();
+    } catch (err) {
+      $('npError').textContent = err.message;
+    } finally {
+      $('btnNpSubmit').disabled = false;
+    }
+  }
+
+  async function refreshAll(force = false) {
+    await Promise.all([loadHealth(), loadTasks(), loadSessions(), loadPeers()]);
+    if (state.viewMode === 'thread' && state.selectedConvId) {
+      await loadThreadDetails(state.selectedConvId, !force);
+    } else if (state.viewMode === 'task' && state.selectedTaskId) {
+      await loadTaskDetail(state.selectedTaskId, !force);
+    }
+  }
+
+  function startTimers() {
+    stopTimers();
+    state.listTimer = setInterval(() => {
+      loadHealth();
+      loadTasks();
+      if (state.sidebarTab === 'sessions') loadSessions();
+    }, 8000);
+    state.peerTimer = setInterval(loadPeers, 15000);
+  }
+
+  function stopTimers() {
+    clearInterval(state.listTimer);
+    clearInterval(state.peerTimer);
+    state.listTimer = null;
+    state.peerTimer = null;
+  }
+
+  // Bindings
+  $('btnRefresh').addEventListener('click', () => refreshAll(true));
+
+  const flushDeferredRenderIfUnselected = () => {
+    if (state.deferredMainRender && !hasSelectionInDetailPane()) {
+      state.deferredMainRender = false;
+      renderMain();
+    }
+  };
+  document.addEventListener('selectionchange', flushDeferredRenderIfUnselected);
+  document.addEventListener('mouseup', flushDeferredRenderIfUnselected);
+  $('btnAlerts').addEventListener('click', () => toggleAlerts());
+  $('btnNewPrompt').addEventListener('click', () => openNewPromptModal());
+  $('btnNpCancel').addEventListener('click', closeNewPromptModal);
+  $('btnNpSubmit').addEventListener('click', handleNewPromptSubmit);
+  $('npNode').addEventListener('change', () => populateModalCaps($('npNode').value, $('npCap').value));
+  $('npCap').addEventListener('change', updateModalWorkspaceLabel);
+  $('npText').addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      handleNewPromptSubmit();
+    }
+  });
+
+  $('btnToken').addEventListener('click', () => openAuthModal(''));
+  $('btnSaveToken').addEventListener('click', () => connectWithToken($('tokenInput').value));
+  $('tokenInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') connectWithToken($('tokenInput').value);
+  });
+  $('btnClearToken').addEventListener('click', () => {
+    localStorage.removeItem(TOKEN_KEY);
+    state.token = '';
+    $('tokenInput').value = '';
+    $('authError').textContent = 'Saved token cleared.';
+  });
+  $('btnCopyHint').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText('cat ~/.config/orch/secrets/local.token');
+      showToast('Copied command');
+    } catch {
+      showToast('Copy failed — select manually');
+    }
+  });
+
+  const setSidebarTab = (tab) => {
+    applySidebarTabUI(tab);
+    if (tab === 'sessions') loadSessions();
+    renderSidebar();
+  };
+  $('tabThreads').addEventListener('click', () => setSidebarTab('threads'));
+  $('tabTasks').addEventListener('click', () => setSidebarTab('tasks'));
+  $('tabSessions').addEventListener('click', () => setSidebarTab('sessions'));
+
+  $('nodeFilters').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-node]');
+    if (!btn) return;
+    state.nodeFilter = btn.dataset.node;
+    $('nodeFilters').querySelectorAll('.pill-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    renderSidebar();
+  });
+
+  $('statusFilters').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-status]');
+    if (!btn) return;
+    state.statusFilter = btn.dataset.status;
+    $('statusFilters').querySelectorAll('.pill-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    renderSidebar();
+  });
+
+  $('searchInput').addEventListener('input', (e) => {
+    state.search = e.target.value;
+    renderSidebar();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if ($('newPromptModal').classList.contains('hidden')) openNewPromptModal();
+      else closeNewPromptModal();
+    } else if (e.key === 'Escape' && !$('newPromptModal').classList.contains('hidden')) {
+      closeNewPromptModal();
+    }
+  });
+
+  window.addEventListener('hashchange', applyRouteFromUrl);
+  window.addEventListener('popstate', applyRouteFromUrl);
+
+  // Boot
+  state.pendingRoute = parseDeepLink();
+  updateAlertsButton();
+  updateSSEBadge();
+  if (state.token) {
+    connectWithToken(state.token);
+  } else {
+    openAuthModal('');
+  }
+})();
+</script>
+</body>
+</html>
