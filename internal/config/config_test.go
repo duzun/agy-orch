@@ -222,3 +222,114 @@ remote_control_watchdog:
 		}
 	}
 }
+
+func TestPeerURLsValidationAndPeerSecurityConfig(t *testing.T) {
+	// EffectiveURLs merges legacy primary/fallback + urls[] in priority order and deduplicates
+	p := PeerDef{
+		NodeID:      "node-b",
+		PrimaryURL:  "https://10.0.0.1:7421/",
+		FallbackURL: "https://192.168.10.20:7421",
+		URLs: []string{
+			"https://192.168.10.20:7421/",
+			"https://203.0.113.10:17421",
+			"https://[2001:db8::10]:17421/",
+		},
+	}
+	eff := p.EffectiveURLs()
+	want := []string{
+		"https://10.0.0.1:7421",
+		"https://192.168.10.20:7421",
+		"https://203.0.113.10:17421",
+		"https://[2001:db8::10]:17421",
+	}
+	if len(eff) != len(want) {
+		t.Fatalf("EffectiveURLs len=%d want=%d (%v)", len(eff), len(want), eff)
+	}
+	for i := range want {
+		if eff[i] != want[i] {
+			t.Fatalf("EffectiveURLs[%d]=%q want=%q", i, eff[i], want[i])
+		}
+		if _, err := ValidatePeerURL(eff[i]); err != nil {
+			t.Fatalf("ValidatePeerURL(%q) unexpected err: %v", eff[i], err)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"http://10.0.0.1:7421",
+		"http://127.0.0.1:7421",
+		"https://user:pass@203.0.113.10:17421",
+		"https://203.0.113.10:99999",
+		"https://203.0.113.10:17421?foo=bar",
+		"https://",
+	} {
+		if _, err := ValidatePeerURL(bad); err == nil {
+			t.Fatalf("expected ValidatePeerURL(%q) to fail", bad)
+		}
+	}
+
+	// Load rejects http:// peer URL in peers.yaml
+	tmp := t.TempDir()
+	badPeers := "peers:\n  - node_id: node-b\n    enabled: true\n    urls:\n      - http://203.0.113.10:17421\n"
+	if err := os.WriteFile(filepath.Join(tmp, "peers.yaml"), []byte(badPeers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to reject http:// URL in peers.yaml")
+	}
+
+	// PeerSecurityConfig normalizes bare IP and CIDR and rejects malformed CIDRs
+	norm, err := (PeerSecurityConfig{AllowedCIDRs: []string{"203.0.113.10", "10.0.0.0/24"}}).Normalized()
+	if err != nil {
+		t.Fatalf("PeerSecurityConfig.Normalized: %v", err)
+	}
+	if norm.MaxConcurrentConns != 64 || norm.MaxAuthFailsPerMin != 20 || norm.HandshakeTimeoutSec != 5 {
+		t.Fatalf("unexpected default peer security values: %+v", norm)
+	}
+	if len(norm.AllowedCIDRs) != 2 || norm.AllowedCIDRs[0] != "203.0.113.10/32" || norm.AllowedCIDRs[1] != "10.0.0.0/24" {
+		t.Fatalf("unexpected normalized CIDRs: %v", norm.AllowedCIDRs)
+	}
+	if _, err := (PeerSecurityConfig{AllowedCIDRs: []string{"not-a-cidr"}}).Normalized(); err == nil {
+		t.Fatalf("expected malformed CIDR to fail validation")
+	}
+}
+
+func TestInspectCertAndMergeNodeCertSANs(t *testing.T) {
+	secretsDir := t.TempDir()
+	if _, err := InitCA(secretsDir, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	issued, err := IssueNodeCertWithDays(secretsDir, secretsDir, "node-b",
+		[]string{"10.0.0.1", "192.168.10.20"},
+		[]string{"node-b", "node-b.local"},
+		365,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := InspectCert(issued["node_cert"], issued["ca_cert"])
+	if err != nil {
+		t.Fatalf("InspectCert: %v", err)
+	}
+	if info.SubjectCN != "node-b" || !info.VerifiedByCA || info.SHA256Fingerprint == "" || info.DaysRemaining < 360 {
+		t.Fatalf("unexpected CertInfo: %+v", info)
+	}
+
+	// Merge preserves existing WG/LAN SANs while appending new public IP / DDNS SAN
+	ips, dns, err := MergeNodeCertSANs(issued["node_cert"], []string{"203.0.113.10", "10.0.0.1"}, []string{"node-b.example.net", "node-b"})
+	if err != nil {
+		t.Fatalf("MergeNodeCertSANs: %v", err)
+	}
+	if len(ips) != 3 || len(dns) != 3 {
+		t.Fatalf("expected 3 IPs and 3 DNS SANs after merge, got ips=%v dns=%v", ips, dns)
+	}
+
+	bak, err := BackupFileIfExists(issued["node_cert"])
+	if err != nil || bak == "" {
+		t.Fatalf("BackupFileIfExists: bak=%q err=%v", bak, err)
+	}
+	if st, err := os.Stat(bak); err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 backup file, got err=%v mode=%v", err, st)
+	}
+}

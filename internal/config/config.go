@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -10,8 +11,10 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -103,11 +106,62 @@ func (c RemoteControlWatchdogConfig) Normalized() (RemoteControlWatchdogConfig, 
 	return out, nil
 }
 
+type PeerSecurityConfig struct {
+	MaxConcurrentConns  int      `yaml:"max_concurrent_conns,omitempty" json:"max_concurrent_conns,omitempty"`
+	MaxAuthFailsPerMin  int      `yaml:"max_auth_fails_per_min,omitempty" json:"max_auth_fails_per_min,omitempty"`
+	HandshakeTimeoutSec int      `yaml:"handshake_timeout_sec,omitempty" json:"handshake_timeout_sec,omitempty"`
+	AllowedCIDRs        []string `yaml:"allowed_cidrs,omitempty" json:"allowed_cidrs,omitempty"`
+}
+
+func DefaultPeerSecurityConfig() PeerSecurityConfig {
+	return PeerSecurityConfig{
+		MaxConcurrentConns:  64,
+		MaxAuthFailsPerMin:  20,
+		HandshakeTimeoutSec: 5,
+	}
+}
+
+func (c PeerSecurityConfig) Normalized() (PeerSecurityConfig, error) {
+	out := c
+	if out.MaxConcurrentConns <= 0 {
+		out.MaxConcurrentConns = 64
+	}
+	if out.MaxAuthFailsPerMin <= 0 {
+		out.MaxAuthFailsPerMin = 20
+	}
+	if out.HandshakeTimeoutSec <= 0 {
+		out.HandshakeTimeoutSec = 5
+	}
+	cleanCIDRs := make([]string, 0, len(out.AllowedCIDRs))
+	for _, raw := range out.AllowedCIDRs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(s); err == nil {
+			cleanCIDRs = append(cleanCIDRs, s)
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			if ip.To4() != nil {
+				cleanCIDRs = append(cleanCIDRs, ip.String()+"/32")
+			} else {
+				cleanCIDRs = append(cleanCIDRs, ip.String()+"/128")
+			}
+			continue
+		}
+		return out, fmt.Errorf("invalid peer_security.allowed_cidrs entry %q", raw)
+	}
+	out.AllowedCIDRs = cleanCIDRs
+	return out, nil
+}
+
 type NodeConfig struct {
 	NodeID                string                      `yaml:"node_id" json:"node_id"`
 	Role                  string                      `yaml:"role" json:"role"`
 	Listen                string                      `yaml:"listen" json:"listen"`
 	PeerListen            string                      `yaml:"peer_listen" json:"peer_listen"`
+	PeerSecurity          PeerSecurityConfig          `yaml:"peer_security,omitempty" json:"peer_security,omitempty"`
 	StateDB               string                      `yaml:"state_db" json:"state_db"`
 	RuntimeDir            string                      `yaml:"runtime_dir" json:"runtime_dir"`
 	AgyBin                string                      `yaml:"agy_bin" json:"agy_bin"`
@@ -145,14 +199,75 @@ type CapabilitiesConfig struct {
 
 type PeerDef struct {
 	NodeID              string   `yaml:"node_id" json:"node_id"`
-	PrimaryURL          string   `yaml:"primary_url" json:"primary_url"`
-	FallbackURL         string   `yaml:"fallback_url" json:"fallback_url"`
+	PrimaryURL          string   `yaml:"primary_url,omitempty" json:"primary_url,omitempty"`
+	FallbackURL         string   `yaml:"fallback_url,omitempty" json:"fallback_url,omitempty"`
+	URLs                []string `yaml:"urls,omitempty" json:"urls,omitempty"`
+	TLSServerName       string   `yaml:"tls_server_name,omitempty" json:"tls_server_name,omitempty"`
+	DialTimeoutMS       int      `yaml:"dial_timeout_ms,omitempty" json:"dial_timeout_ms,omitempty"`
 	Enabled             bool     `yaml:"enabled" json:"enabled"`
 	AllowRelay          bool     `yaml:"allow_relay,omitempty" json:"allow_relay,omitempty"`
 	AllowLocalOnly      bool     `yaml:"allow_local_only,omitempty" json:"allow_local_only,omitempty"`
 	AllowedCapabilities []string `yaml:"allowed_capabilities,omitempty" json:"allowed_capabilities,omitempty"`
 	AllowedPaths        []string `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
 	Capabilities        []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
+}
+
+// EffectiveURLs returns the ordered, deduplicated list of candidate peer base URLs,
+// preserving backward compatibility with primary_url/fallback_url while supporting urls[].
+func (p PeerDef) EffectiveURLs() []string {
+	raw := make([]string, 0, len(p.URLs)+2)
+	if s := strings.TrimRight(strings.TrimSpace(p.PrimaryURL), "/"); s != "" {
+		raw = append(raw, s)
+	}
+	if s := strings.TrimRight(strings.TrimSpace(p.FallbackURL), "/"); s != "" {
+		raw = append(raw, s)
+	}
+	for _, u := range p.URLs {
+		if s := strings.TrimRight(strings.TrimSpace(u), "/"); s != "" {
+			raw = append(raw, s)
+		}
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ValidatePeerURL enforces strict HTTPS (mTLS) URLs for peer endpoints on any valid port.
+func ValidatePeerURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("empty peer URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid peer URL %q: %w", raw, err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("peer URL %q must use https:// scheme", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("peer URL %q must not embed userinfo", raw)
+	}
+	host := u.Hostname()
+	if strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("peer URL %q missing host", raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("peer URL %q has invalid port %q", raw, portStr)
+		}
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("peer URL %q must not include query or fragment", raw)
+	}
+	return trimmed, nil
 }
 
 const EnvWorkerIsolated = "ORCH_WORKER_ISOLATED"
@@ -248,6 +363,7 @@ func DefaultNodeConfig() NodeConfig {
 		Role:               "orchestrator",
 		Listen:             "127.0.0.1:7420",
 		PeerListen:         "",
+		PeerSecurity:       DefaultPeerSecurityConfig(),
 		StateDB:            defaultHomeJoin(".local", "share", "orch", "state.db"),
 		RuntimeDir:         runtimeDir,
 		AgyBin:             defaultHomeJoin(".local", "bin", "agy"),
@@ -421,6 +537,11 @@ func Load(configDir string) (*Bundle, error) {
 		return nil, fmt.Errorf("load node.yaml: %w", err)
 	}
 	node.RemoteControlWatchdog = rcCfg
+	peerSec, err := node.PeerSecurity.Normalized()
+	if err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.PeerSecurity = peerSec
 
 	caps := DefaultCapabilitiesConfig()
 	capsPath := filepath.Join(configDir, "capabilities.yaml")
@@ -435,6 +556,16 @@ func Load(configDir string) (*Bundle, error) {
 	var peers PeersConfig
 	if err := readYAMLIfExists(filepath.Join(configDir, "peers.yaml"), &peers); err != nil {
 		return nil, fmt.Errorf("load peers.yaml: %w", err)
+	}
+	for i := range peers.Peers {
+		p := &peers.Peers[i]
+		p.NodeID = strings.TrimSpace(p.NodeID)
+		p.TLSServerName = strings.TrimSpace(p.TLSServerName)
+		for _, u := range p.EffectiveURLs() {
+			if _, err := ValidatePeerURL(u); err != nil {
+				return nil, fmt.Errorf("load peers.yaml (peer %s): %w", p.NodeID, err)
+			}
+		}
 	}
 
 	tok, err := EnsureLocalToken(secretsDir)
@@ -572,9 +703,123 @@ func InitCA(secretsDir, nodeID string) (map[string]string, error) {
 	}, nil
 }
 
+// CertInfo describes non-secret metadata for an X.509 certificate.
+type CertInfo struct {
+	Path              string   `json:"path"`
+	SubjectCN         string   `json:"subject_cn"`
+	IssuerCN          string   `json:"issuer_cn"`
+	Serial            string   `json:"serial"`
+	NotBefore         string   `json:"not_before"`
+	NotAfter          string   `json:"not_after"`
+	DaysRemaining     int      `json:"days_remaining"`
+	DNSNames          []string `json:"dns_names,omitempty"`
+	IPAddresses       []string `json:"ip_addresses,omitempty"`
+	SHA256Fingerprint string   `json:"sha256_fingerprint"`
+	VerifiedByCA      bool     `json:"verified_by_ca"`
+	VerifyError       string   `json:"verify_error,omitempty"`
+}
+
+// InspectCert parses an X.509 PEM certificate and optionally verifies it against caCertPath.
+func InspectCert(certPath, caCertPath string) (CertInfo, error) {
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return CertInfo{}, fmt.Errorf("read cert %s: %w", certPath, err)
+	}
+	blk, _ := pem.Decode(raw)
+	if blk == nil {
+		return CertInfo{}, fmt.Errorf("invalid PEM in %s", certPath)
+	}
+	cert, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		return CertInfo{}, fmt.Errorf("parse cert %s: %w", certPath, err)
+	}
+	sum := sha256.Sum256(cert.Raw)
+	ips := make([]string, 0, len(cert.IPAddresses))
+	for _, ip := range cert.IPAddresses {
+		ips = append(ips, ip.String())
+	}
+	dns := append([]string(nil), cert.DNSNames...)
+	daysRem := int(time.Until(cert.NotAfter).Hours() / 24)
+	info := CertInfo{
+		Path:              certPath,
+		SubjectCN:         cert.Subject.CommonName,
+		IssuerCN:          cert.Issuer.CommonName,
+		Serial:            cert.SerialNumber.Text(16),
+		NotBefore:         cert.NotBefore.UTC().Format(time.RFC3339),
+		NotAfter:          cert.NotAfter.UTC().Format(time.RFC3339),
+		DaysRemaining:     daysRem,
+		DNSNames:          dns,
+		IPAddresses:       ips,
+		SHA256Fingerprint: hex.EncodeToString(sum[:]),
+	}
+	if strings.TrimSpace(caCertPath) != "" {
+		if caPEM, err := os.ReadFile(caCertPath); err == nil {
+			pool := x509.NewCertPool()
+			if pool.AppendCertsFromPEM(caPEM) {
+				if _, vErr := cert.Verify(x509.VerifyOptions{
+					Roots:     pool,
+					KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+				}); vErr == nil {
+					info.VerifiedByCA = true
+				} else {
+					info.VerifyError = vErr.Error()
+				}
+			} else {
+				info.VerifyError = "failed to parse CA PEM"
+			}
+		} else if !os.IsNotExist(err) {
+			info.VerifyError = err.Error()
+		}
+	}
+	return info, nil
+}
+
+// MergeNodeCertSANs reads existing IP and DNS SANs from existingCertPath and appends addIPs/addDNS
+// without duplicates, so rotating or adding internet SANs preserves WireGuard/LAN SANs.
+func MergeNodeCertSANs(existingCertPath string, addIPs, addDNS []string) ([]string, []string, error) {
+	info, err := InspectCert(existingCertPath, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	ipSeen := make(map[string]bool)
+	var ips []string
+	for _, raw := range append(info.IPAddresses, addIPs...) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			s = ip.String()
+		}
+		if !ipSeen[s] {
+			ipSeen[s] = true
+			ips = append(ips, s)
+		}
+	}
+	dnsSeen := make(map[string]bool)
+	var dns []string
+	for _, raw := range append(info.DNSNames, addDNS...) {
+		s := strings.TrimSpace(raw)
+		if s == "" || dnsSeen[s] {
+			continue
+		}
+		dnsSeen[s] = true
+		dns = append(dns, s)
+	}
+	return ips, dns, nil
+}
+
 // IssueNodeCert issues an Ed25519 mTLS certificate (ServerAuth + ClientAuth) signed by ca.crt/ca.key
 // in secretsDir with explicit IP and DNS SANs, writing <nodeID>.crt and <nodeID>.key (0600) to outDir.
 func IssueNodeCert(secretsDir, outDir, nodeID string, ips []string, dnsNames []string) (map[string]string, error) {
+	return IssueNodeCertWithDays(secretsDir, outDir, nodeID, ips, dnsNames, 730)
+}
+
+// IssueNodeCertWithDays issues an Ed25519 mTLS certificate valid for validDays days (default 730).
+func IssueNodeCertWithDays(secretsDir, outDir, nodeID string, ips []string, dnsNames []string, validDays int) (map[string]string, error) {
+	if validDays <= 0 {
+		validDays = 730
+	}
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
 		return nil, fmt.Errorf("nodeID is required")
@@ -660,7 +905,7 @@ func IssueNodeCert(secretsDir, outDir, nodeID string, ips []string, dnsNames []s
 		DNSNames:    cleanDNS,
 		IPAddresses: parsedIPs,
 		NotBefore:   now.Add(-5 * time.Minute),
-		NotAfter:    now.AddDate(2, 0, 0),
+		NotAfter:    now.AddDate(0, 0, validDays),
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
@@ -675,10 +920,11 @@ func IssueNodeCert(secretsDir, outDir, nodeID string, ips []string, dnsNames []s
 
 	certPath := filepath.Join(outDir, nodeID+".crt")
 	keyPath := filepath.Join(outDir, nodeID+".key")
-	if err := writePEM(certPath, "CERTIFICATE", nodeDER, 0o600); err != nil {
+	// Write key first, then cert atomically so live hot-reloaders reading on cert mtime see matching key+cert.
+	if err := writePEM(keyPath, "PRIVATE KEY", nodeKeyPKCS8, 0o600); err != nil {
 		return nil, err
 	}
-	if err := writePEM(keyPath, "PRIVATE KEY", nodeKeyPKCS8, 0o600); err != nil {
+	if err := writePEM(certPath, "CERTIFICATE", nodeDER, 0o600); err != nil {
 		return nil, err
 	}
 	return map[string]string{
@@ -688,10 +934,58 @@ func IssueNodeCert(secretsDir, outDir, nodeID string, ips []string, dnsNames []s
 	}, nil
 }
 
+// BackupFileIfExists copies path to path+".bak" with 0600 permissions if path exists.
+func BackupFileIfExists(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	bak := path + ".bak"
+	if err := writeFileAtomic(bak, data, 0o600); err != nil {
+		return "", err
+	}
+	return bak, nil
+}
+
 func writePEM(path, typ string, der []byte, mode os.FileMode) error {
 	block := pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der})
-	if err := os.WriteFile(path, block, mode); err != nil {
+	return writeFileAtomic(path, block, mode)
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return os.Chmod(path, mode)
 }

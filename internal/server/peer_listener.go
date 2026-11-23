@@ -8,9 +8,11 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"syscall"
 	"sync"
+	"syscall"
 	"time"
+
+	"agy-orch/internal/config"
 )
 
 // PeerListenerStatus describes the live binding status of one configured peer_listen address.
@@ -20,13 +22,16 @@ type PeerListenerStatus struct {
 	LastError     string `json:"last_error,omitempty"`
 	BoundSince    string `json:"bound_since,omitempty"`
 	LastAttemptAt string `json:"last_attempt_at,omitempty"`
+	ActiveConns   int64  `json:"active_conns,omitempty"`
+	RejectedConns int64  `json:"rejected_conns,omitempty"`
 }
 
 type peerListenerSlot struct {
-	addr   string
-	ipStr  string
-	status PeerListenerStatus
-	srv    *http.Server
+	addr     string
+	ipStr    string
+	status   PeerListenerStatus
+	srv      *http.Server
+	hardened *hardenedListener
 }
 
 // PeerListenerManager dynamically binds, monitors, and rebinds mTLS peer_listen addresses
@@ -38,6 +43,7 @@ type PeerListenerManager struct {
 	nodeID   string
 	audit    func(actor, action, target string, details any)
 	interval time.Duration
+	secCfg   config.PeerSecurityConfig
 
 	listenFn   func(network, address string) (net.Listener, error)
 	localIPsFn func() (map[string]bool, error)
@@ -79,11 +85,22 @@ func NewPeerListenerManager(
 		nodeID:     nodeID,
 		audit:      audit,
 		interval:   5 * time.Second,
+		secCfg:     config.DefaultPeerSecurityConfig(),
 		listenFn:   net.Listen,
 		localIPsFn: enumerateLocalIPs,
 		nowFn:      time.Now,
 		slots:      slots,
 	}
+}
+
+func (m *PeerListenerManager) SetSecurityConfig(cfg config.PeerSecurityConfig) {
+	norm, err := cfg.Normalized()
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.secCfg = norm
+	m.mu.Unlock()
 }
 
 func (m *PeerListenerManager) SetReconcileInterval(d time.Duration) {
@@ -191,6 +208,7 @@ func (m *PeerListenerManager) Reconcile(ctx context.Context) {
 			if !ipPresent {
 				dropServers = append(dropServers, toShutdown{addr: slot.addr, srv: slot.srv})
 				slot.srv = nil
+				slot.hardened = nil
 				prevState := slot.status.State
 				slot.status.State = "pending"
 				slot.status.BoundSince = ""
@@ -258,18 +276,27 @@ func (m *PeerListenerManager) Reconcile(ctx context.Context) {
 			continue
 		}
 
-		serveLn := ln
+		hl := newHardenedListener(ln, m.secCfg, m.nodeID, m.audit)
+		serveLn := net.Listener(hl)
 		if m.tlsCfg != nil {
-			serveLn = tls.NewListener(ln, m.tlsCfg)
+			serveLn = tls.NewListener(hl, m.tlsCfg)
+		}
+		handshakeTimeout := time.Duration(m.secCfg.HandshakeTimeoutSec) * time.Second
+		if handshakeTimeout <= 0 {
+			handshakeTimeout = 5 * time.Second
 		}
 		ps := &http.Server{
 			Addr:              slot.addr,
 			Handler:           m.handler,
-			ReadHeaderTimeout: 10 * time.Second,
+			ReadHeaderTimeout: handshakeTimeout,
 			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      60 * time.Second,
 			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    32 << 10,
+			ErrorLog:          newPeerErrorLogger(hl),
 		}
 		slot.srv = ps
+		slot.hardened = hl
 		slot.status.State = "bound"
 		slot.status.LastError = ""
 		slot.status.BoundSince = nowStr
@@ -293,6 +320,7 @@ func (m *PeerListenerManager) Reconcile(ctx context.Context) {
 			m.mu.Lock()
 			if !m.closed && s.srv == httpSrv {
 				s.srv = nil
+				s.hardened = nil
 				s.status.State = "error"
 				s.status.BoundSince = ""
 				s.status.LastError = err.Error()
@@ -321,7 +349,11 @@ func (m *PeerListenerManager) Snapshot() []PeerListenerStatus {
 	defer m.mu.Unlock()
 	out := make([]PeerListenerStatus, len(m.slots))
 	for i, s := range m.slots {
-		out[i] = s.status
+		st := s.status
+		if s.hardened != nil {
+			st.ActiveConns, st.RejectedConns = s.hardened.stats()
+		}
+		out[i] = st
 	}
 	return out
 }
@@ -335,6 +367,7 @@ func (m *PeerListenerManager) Shutdown(ctx context.Context) error {
 		if slot.srv != nil {
 			servers = append(servers, slot.srv)
 			slot.srv = nil
+			slot.hardened = nil
 			slot.status.State = "pending"
 			slot.status.BoundSince = ""
 		}

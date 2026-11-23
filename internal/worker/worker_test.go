@@ -113,11 +113,30 @@ wait $CHILD_PID
 		t.Fatalf("expected task status 'cancelled', got %q", finalStatus)
 	}
 
-	// Verify child process is dead (ESRCH)
+	// Verify child process is terminated (ESRCH, or defunct zombie in PID-namespace containers without an init reaper)
 	time.Sleep(150 * time.Millisecond)
-	if err := syscall.Kill(childPID, 0); err == nil {
+	if !isProcessTerminated(childPID) {
 		t.Fatalf("expected child process %d to be terminated with process group, but it is still alive", childPID)
 	}
+}
+
+func isProcessTerminated(pid int) bool {
+	if err := syscall.Kill(pid, 0); err != nil {
+		return true
+	}
+	// On Linux, kill(pid, 0) returns nil for a terminated zombie (state 'Z' or 'X') awaiting PID 1 reap.
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	raw := string(stat)
+	if idx := strings.LastIndexByte(raw, ')'); idx >= 0 && idx+2 < len(raw) {
+		state := raw[idx+2]
+		if state == 'Z' || state == 'X' || state == 'x' {
+			return true
+		}
+	}
+	return false
 }
 
 func TestResolveAgyModeReadOnlyLock(t *testing.T) {

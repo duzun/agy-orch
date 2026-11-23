@@ -67,7 +67,7 @@ Subcommands:
   ctl     Local control & emergency kill-switch CLI:
             health | capabilities | sessions | peers | peer-capabilities |
             rc-status | rc-restart | tasks | status | submit | approve |
-            cancel | stop-all | audit | ca-init | cert-issue`)
+            cancel | stop-all | audit | ca-init | cert-issue | cert-info`)
 }
 
 func runServe(args []string) error {
@@ -101,10 +101,19 @@ func runServe(args []string) error {
 		if p.Enabled {
 			st = "configured"
 		}
+		effURLs := p.EffectiveURLs()
+		primaryURL := p.PrimaryURL
+		fallbackURL := p.FallbackURL
+		if primaryURL == "" && len(effURLs) > 0 {
+			primaryURL = effURLs[0]
+		}
+		if fallbackURL == "" && len(effURLs) > 1 {
+			fallbackURL = effURLs[1]
+		}
 		_ = store.UpsertPeer(state.Peer{
 			NodeID:       p.NodeID,
-			PrimaryURL:   p.PrimaryURL,
-			FallbackURL:  p.FallbackURL,
+			PrimaryURL:   primaryURL,
+			FallbackURL:  fallbackURL,
 			Capabilities: p.Capabilities,
 			Status:       st,
 		})
@@ -162,6 +171,7 @@ func runServe(args []string) error {
 				_ = store.AppendAudit(actor, action, target, details)
 			},
 		)
+		peerMgr.SetSecurityConfig(bundle.Node.PeerSecurity)
 		srv.SetPeerListenerManager(peerMgr)
 		peerMgr.Reconcile(peerCtx)
 		go peerMgr.Start(peerCtx)
@@ -216,7 +226,7 @@ func runCtl(args []string) error {
 		return err
 	}
 	if len(args) < 1 {
-		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|peers|peer-capabilities|rc-status|rc-restart|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue")
+		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|peers|peer-capabilities|rc-status|rc-restart|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -244,28 +254,81 @@ func runCtl(args []string) error {
 		nodeID := fs.String("node", "", "target node ID (e.g. node-a, node-b)")
 		ipCSV := fs.String("ip", "", "comma-separated IP SANs")
 		dnsCSV := fs.String("dns", "", "comma-separated DNS SANs")
-		outDir := fs.String("out", "", "output directory (default ~/.config/orch/secrets/issued)")
+		days := fs.Int("days", 730, "certificate validity in days")
+		mergeFrom := fs.String("merge-from", "", "optional existing cert PEM path whose IP/DNS SANs are preserved")
+		install := fs.Bool("install", false, "atomically install into secrets dir (backs up previous .crt/.key to .bak)")
+		outDir := fs.String("out", "", "output directory (default ~/.config/orch/secrets/issued, or secrets dir when --install)")
 		_ = fs.Parse(rest)
-		if strings.TrimSpace(*nodeID) == "" {
+		cleanNode := strings.TrimSpace(*nodeID)
+		if cleanNode == "" {
 			return fmt.Errorf("--node is required")
 		}
-		targetOut := *outDir
-		if targetOut == "" {
+		targetOut := strings.TrimSpace(*outDir)
+		if *install {
+			targetOut = bundle.SecretsDir
+		} else if targetOut == "" {
 			targetOut = filepath.Join(bundle.SecretsDir, "issued")
 		}
 		ips := splitCSV(*ipCSV)
 		dns := splitCSV(*dnsCSV)
-		paths, err := config.IssueNodeCert(bundle.SecretsDir, targetOut, *nodeID, ips, dns)
+		if mf := strings.TrimSpace(*mergeFrom); mf != "" {
+			mergedIPs, mergedDNS, mErr := config.MergeNodeCertSANs(config.ExpandPath(mf), ips, dns)
+			if mErr != nil {
+				return fmt.Errorf("merge SANs from %s: %w", mf, mErr)
+			}
+			ips, dns = mergedIPs, mergedDNS
+		}
+		var backups []string
+		if *install {
+			for _, p := range []string{
+				filepath.Join(targetOut, cleanNode+".crt"),
+				filepath.Join(targetOut, cleanNode+".key"),
+			} {
+				if bak, bErr := config.BackupFileIfExists(p); bErr != nil {
+					return fmt.Errorf("backup %s: %w", p, bErr)
+				} else if bak != "" {
+					backups = append(backups, bak)
+				}
+			}
+		}
+		paths, err := config.IssueNodeCertWithDays(bundle.SecretsDir, targetOut, cleanNode, ips, dns, *days)
 		if err != nil {
 			return err
 		}
-		return printPrettyJSON(map[string]any{
+		out := map[string]any{
 			"status":  "ok",
-			"node_id": *nodeID,
+			"node_id": cleanNode,
+			"days":    *days,
 			"ips":     ips,
 			"dns":     dns,
 			"files":   paths,
-		})
+		}
+		if len(backups) > 0 {
+			out["backups"] = backups
+		}
+		return printPrettyJSON(out)
+	}
+
+	if action == "cert-info" {
+		fs := flag.NewFlagSet("cert-info", flag.ExitOnError)
+		nodeID := fs.String("node", "", "node ID in secrets dir (defaults to local node_id)")
+		certPath := fs.String("cert", "", "explicit PEM certificate path to inspect")
+		_ = fs.Parse(rest)
+		targetCert := strings.TrimSpace(*certPath)
+		if targetCert == "" {
+			n := strings.TrimSpace(*nodeID)
+			if n == "" {
+				n = bundle.Node.NodeID
+			}
+			targetCert = filepath.Join(bundle.SecretsDir, n+".crt")
+		} else {
+			targetCert = config.ExpandPath(targetCert)
+		}
+		info, err := config.InspectCert(targetCert, filepath.Join(bundle.SecretsDir, "ca.crt"))
+		if err != nil {
+			return err
+		}
+		return printPrettyJSON(info)
 	}
 
 	switch action {

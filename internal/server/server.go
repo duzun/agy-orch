@@ -1288,15 +1288,38 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(s.bundle.Peers.Peers))
 	for _, p := range s.bundle.Peers.Peers {
+		effURLs := p.EffectiveURLs()
+		primaryURL := p.PrimaryURL
+		fallbackURL := p.FallbackURL
+		if primaryURL == "" && len(effURLs) > 0 {
+			primaryURL = effURLs[0]
+		}
+		if fallbackURL == "" && len(effURLs) > 1 {
+			fallbackURL = effURLs[1]
+		}
 		entry := map[string]any{
-			"node_id":      p.NodeID,
-			"primary_url":  p.PrimaryURL,
-			"fallback_url": p.FallbackURL,
-			"enabled":      p.Enabled,
-			"status":       "disabled",
+			"node_id":         p.NodeID,
+			"primary_url":     primaryURL,
+			"fallback_url":    fallbackURL,
+			"urls":            effURLs,
+			"tls_server_name": p.TLSServerName,
+			"enabled":         p.Enabled,
+			"status":          "disabled",
 		}
 		if p.Enabled && s.peerClient != nil {
-			probeCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+			dial := s.peerClient.DialTimeoutForPeer(p.NodeID)
+			nURLs := len(effURLs)
+			if nURLs < 1 {
+				nURLs = 1
+			}
+			probeBudget := time.Duration(nURLs)*dial + 2*time.Second
+			if probeBudget < 5*time.Second {
+				probeBudget = 5 * time.Second
+			}
+			if probeBudget > 12*time.Second {
+				probeBudget = 12 * time.Second
+			}
+			probeCtx, cancel := context.WithTimeout(r.Context(), probeBudget)
 			health, usedURL, err := s.peerClient.Health(probeCtx, p.NodeID)
 			cancel()
 			if err != nil {
@@ -1308,8 +1331,8 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 				entry["health"] = health
 				_ = s.store.UpsertPeer(state.Peer{
 					NodeID:      p.NodeID,
-					PrimaryURL:  p.PrimaryURL,
-					FallbackURL: p.FallbackURL,
+					PrimaryURL:  primaryURL,
+					FallbackURL: fallbackURL,
 					LastSeen:    time.Now().UTC().Format(time.RFC3339),
 					Status:      "online",
 				})

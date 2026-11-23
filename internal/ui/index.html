@@ -1894,7 +1894,12 @@
         const st = p.status || 'unknown';
         const prc = p.health && p.health.remote_control && p.health.remote_control.health && p.health.remote_control.health !== 'not_installed'
           ? ` · RC:${p.health.remote_control.health}` : '';
-        return `<button class="badge ${nodeBadgeClass(p.node_id)}" data-peer-prompt="${escapeHtml(p.node_id)}" type="button" title="${escapeHtml(p.active_url || p.primary_url || '')} — click to prompt ${escapeHtml(p.node_id)}">${escapeHtml(p.node_id)}: ${escapeHtml(st + prc)}</button>`;
+        const urls = Array.isArray(p.urls) ? p.urls : [];
+        const activeUrl = p.active_url || p.primary_url || (urls[0] || '');
+        const routeIdx = p.active_url && urls.length > 1 ? urls.indexOf(p.active_url) : -1;
+        const routeNote = routeIdx >= 0 ? ` (route ${routeIdx + 1}/${urls.length})` : '';
+        const tip = `${activeUrl}${routeNote} — click to prompt ${p.node_id}`;
+        return `<button class="badge ${nodeBadgeClass(p.node_id)}" data-peer-prompt="${escapeHtml(p.node_id)}" type="button" title="${escapeHtml(tip)}">${escapeHtml(p.node_id)}: ${escapeHtml(st + prc)}</button>`;
       }).join('');
     }
     if (peersHtml === state.lastPeersHtml) return;
