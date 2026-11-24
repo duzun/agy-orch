@@ -218,3 +218,53 @@ func ValidateConversationIDFormat(convID string) error {
 	}
 	return nil
 }
+
+// IsConversationAllowlisted reports whether convID is explicitly listed in an enabled peer's
+// allowed_conversations allowlist.
+func (e *Engine) IsConversationAllowlisted(caller Principal, convID string) bool {
+	if !caller.IsPeer() || strings.TrimSpace(caller.NodeID) == "" {
+		return false
+	}
+	cid := strings.TrimSpace(convID)
+	if cid == "" {
+		return false
+	}
+	e.mu.RLock()
+	pp, hasPeer := e.Peers[caller.NodeID]
+	allowed := hasPeer && pp.Enabled && pp.AllowedConversations[cid]
+	e.mu.RUnlock()
+	return allowed
+}
+
+// AuthorizeConversation verifies whether caller may target convID in resolvedWorkspace.
+// Local callers are always allowed (after format validation). Authenticated mTLS peers are
+// allowed when they already own the persisted session OR when convID is explicitly listed in
+// that peer's allowed_conversations (for local or not-yet-persisted local CLI conversations),
+// while still enforcing workspace consistency when a persisted workspace exists.
+func (e *Engine) AuthorizeConversation(caller Principal, convID, resolvedWorkspace, sessionOwner, sessionWorkspace string, sessionExists bool) error {
+	if err := ValidateConversationIDFormat(convID); err != nil {
+		return err
+	}
+	if caller.IsLocal() {
+		return nil
+	}
+	if !caller.IsPeer() || strings.TrimSpace(caller.NodeID) == "" {
+		return fmt.Errorf("%w: unauthenticated peer identity", ErrConversationForbidden)
+	}
+	owner := strings.TrimSpace(sessionOwner)
+	sessWS := strings.TrimSpace(sessionWorkspace)
+	if sessionExists && sessWS != "" && sessWS != resolvedWorkspace {
+		return fmt.Errorf("%w: workspace mismatch for %s", ErrConversationForbidden, convID)
+	}
+	if sessionExists && owner != "" && owner == caller.CanonicalID() {
+		return nil
+	}
+	if e.IsConversationAllowlisted(caller, convID) {
+		// Allowlisted sharing applies to local conversations (including local CLI conversations
+		// not yet recorded in orchd's sessions table), never another peer's private session.
+		if !sessionExists || owner == "" || owner == "local" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrConversationForbidden, convID)
+}

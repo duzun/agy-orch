@@ -185,3 +185,61 @@ func TestPeerHopProvenanceAndAuthzModel(t *testing.T) {
 		t.Fatalf("expected peer-a allowed workspace, got %q err=%v", ws, err)
 	}
 }
+
+func TestAuthorizeConversationAllowlistAndOwnership(t *testing.T) {
+	eng := New("node-a", 4, nil, nil, nil)
+	eng.SetPeerPolicies(map[string]PeerPolicy{
+		"peer-a": {
+			Enabled:              true,
+			AllowedConversations: map[string]bool{"conv-shared-local": true, "conv-cli-only": true},
+		},
+		"peer-b": {
+			Enabled: true,
+		},
+		"peer-disabled": {
+			Enabled:              false,
+			AllowedConversations: map[string]bool{"conv-shared-local": true},
+		},
+	})
+
+	local := LocalPrincipal("node-a")
+	peerA := PeerPrincipal("peer-a")
+	peerB := PeerPrincipal("peer-b")
+	peerDisabled := PeerPrincipal("peer-disabled")
+
+	// Local caller allowed for any valid conversation_id
+	if err := eng.AuthorizeConversation(local, "conv-any", "/ws", "local", "/ws", true); err != nil {
+		t.Fatalf("local caller should be allowed: %v", err)
+	}
+	// Peer owner allowed for its own session
+	if err := eng.AuthorizeConversation(peerB, "conv-b-own", "/ws", "peer:peer-b", "/ws", true); err != nil {
+		t.Fatalf("peer owner should access own conversation: %v", err)
+	}
+	// Non-allowlisted local conversation denied
+	if err := eng.AuthorizeConversation(peerA, "conv-private-local", "/ws", "local", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for non-allowlisted local conv, got %v", err)
+	}
+	// Allowlisted local conversation allowed for peer-a (persisted local session AND not-yet-persisted local CLI session)
+	if err := eng.AuthorizeConversation(peerA, "conv-shared-local", "/ws", "local", "/ws", true); err != nil {
+		t.Fatalf("expected peer-a allowed on allowlisted local conv, got %v", err)
+	}
+	if err := eng.AuthorizeConversation(peerA, "conv-cli-only", "/ws", "", "", false); err != nil {
+		t.Fatalf("expected peer-a allowed on allowlisted unpersisted local CLI conv, got %v", err)
+	}
+	// Workspace mismatch still denied even when allowlisted
+	if err := eng.AuthorizeConversation(peerA, "conv-shared-local", "/other-ws", "local", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden on workspace mismatch, got %v", err)
+	}
+	// Different peer not in allowlist denied
+	if err := eng.AuthorizeConversation(peerB, "conv-shared-local", "/ws", "local", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for peer-b not in allowlist, got %v", err)
+	}
+	// Disabled peer denied even if listed
+	if err := eng.AuthorizeConversation(peerDisabled, "conv-shared-local", "/ws", "local", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for disabled peer, got %v", err)
+	}
+	// Allowlist must NOT allow stealing another peer's private session
+	if err := eng.AuthorizeConversation(peerA, "conv-shared-local", "/ws", "peer:peer-b", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden when session is owned by another peer, got %v", err)
+	}
+}

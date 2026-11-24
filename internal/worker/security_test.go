@@ -160,6 +160,53 @@ echo '{"type":"result","status":"SUCCESS","conversation_id":"conv_w1","text":"ok
 		}
 	}
 
+	// 4b. Direct Dispatch allows explicitly allowlisted local conversation for peer-a while rejecting peer-b
+	pol.SetPeerPolicies(map[string]policy.PeerPolicy{
+		"peer-a": {
+			Enabled:              true,
+			AllowedConversations: map[string]bool{"conv_foreign_local": true},
+		},
+		"peer-b": {
+			Enabled: true,
+		},
+	})
+	tPeerBDenied := &state.Task{
+		TaskID:         "tsk_w_conv_peerb_denied",
+		TraceID:        "trc_w_conv_peerb_denied",
+		OriginNode:     "peer-b",
+		OwnerPrincipal: "peer:peer-b",
+		SenderNode:     "peer-b",
+		RecipientNode:  "node-b",
+		Capability:     "project.analyze",
+		Description:    "peer-b denied on peer-a allowlisted conv",
+		Context:        json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"conv_foreign_local","prompt":"hi","backend":"print"}`),
+		Status:         "queued",
+	}
+	_ = st.CreateTask(tPeerBDenied)
+	if err := mgr.Dispatch(tPeerBDenied, csAnalyze); !errors.Is(err, policy.ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for peer-b, got %v", err)
+	}
+	tPeerAAllowed := &state.Task{
+		TaskID:         "tsk_w_conv_peera_ok",
+		TraceID:        "trc_w_conv_peera_ok",
+		OriginNode:     "peer-a",
+		OwnerPrincipal: "peer:peer-a",
+		SenderNode:     "peer-a",
+		RecipientNode:  "node-b",
+		Capability:     "project.analyze",
+		Description:    "peer-a allowed on allowlisted local conv",
+		Context:        json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"conv_foreign_local","prompt":"hi","backend":"print"}`),
+		Status:         "queued",
+	}
+	_ = st.CreateTask(tPeerAAllowed)
+	if err := mgr.Dispatch(tPeerAAllowed, csAnalyze); err != nil {
+		t.Fatalf("expected peer-a allowlisted dispatch to succeed, got %v", err)
+	}
+	if got := waitForTaskTerminal(t, st, tPeerAAllowed.TaskID, 5*time.Second); got.Status != "completed" {
+		t.Fatalf("expected allowlisted peer-a task completed, got status=%s err=%q", got.Status, got.ErrorText)
+	}
+	pol.SetPeerPolicies(nil)
+
 	// 5. Print worker env must scrub ORCH_*, set ORCH_WORKER_ISOLATED=1, and pass allowNonWorkspaceAccess=false
 	tValid := &state.Task{
 		TaskID:         "tsk_w_valid",

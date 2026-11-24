@@ -716,6 +716,7 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 	}
 
 	convArg := strFromMap(ctxMap, "conversation_id", "conversation")
+	sessionOwnerPrincipal := caller.CanonicalID()
 	if convArg != "" {
 		if err := policy.ValidateConversationIDFormat(convArg); err != nil {
 			_ = m.store.SetTaskResult(task.TaskID, "failed", nil, err.Error())
@@ -723,10 +724,21 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 		}
 		if caller.IsPeer() {
 			sess, gErr := m.store.GetSession(convArg)
-			if gErr != nil || sess.OwnerPrincipal == "" || sess.OwnerPrincipal != caller.CanonicalID() || (sess.Workspace != "" && sess.Workspace != workspace) {
-				err = fmt.Errorf("%w: %s", policy.ErrConversationForbidden, convArg)
-				_ = m.store.SetTaskResult(task.TaskID, "failed", nil, err.Error())
-				return err
+			var sessOwner, sessWS string
+			sessExists := gErr == nil && sess != nil
+			if sessExists {
+				sessOwner = sess.OwnerPrincipal
+				sessWS = sess.Workspace
+			}
+			if authErr := m.policy.AuthorizeConversation(caller, convArg, workspace, sessOwner, sessWS, sessExists); authErr != nil {
+				_ = m.store.SetTaskResult(task.TaskID, "failed", nil, authErr.Error())
+				return authErr
+			}
+			// Preserve "local" ownership when a peer targets an allowlisted local conversation
+			// (including local CLI conversations not yet recorded in orchd's sessions table),
+			// so revoking allowed_conversations immediately revokes peer access.
+			if m.policy.IsConversationAllowlisted(caller, convArg) && (!sessExists || sessOwner == "" || sessOwner == "local") {
+				sessionOwnerPrincipal = "local"
 			}
 		}
 	}
@@ -824,7 +836,7 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 	}()
 
 	proj := strFromMap(ctxMap, "project", "project_id")
-	ownerPrincipal := caller.CanonicalID()
+	ownerPrincipal := sessionOwnerPrincipal
 	startTime := time.Now()
 
 	if backend == "acp" {

@@ -207,9 +207,10 @@ type PeerDef struct {
 	Enabled             bool     `yaml:"enabled" json:"enabled"`
 	AllowRelay          bool     `yaml:"allow_relay,omitempty" json:"allow_relay,omitempty"`
 	AllowLocalOnly      bool     `yaml:"allow_local_only,omitempty" json:"allow_local_only,omitempty"`
-	AllowedCapabilities []string `yaml:"allowed_capabilities,omitempty" json:"allowed_capabilities,omitempty"`
-	AllowedPaths        []string `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
-	Capabilities        []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
+	AllowedCapabilities  []string `yaml:"allowed_capabilities,omitempty" json:"allowed_capabilities,omitempty"`
+	AllowedPaths         []string `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
+	AllowedConversations []string `yaml:"allowed_conversations,omitempty" json:"allowed_conversations,omitempty"`
+	Capabilities         []string `yaml:"capabilities,omitempty" json:"capabilities,omitempty"`
 }
 
 // EffectiveURLs returns the ordered, deduplicated list of candidate peer base URLs,
@@ -565,6 +566,24 @@ func Load(configDir string) (*Bundle, error) {
 			if _, err := ValidatePeerURL(u); err != nil {
 				return nil, fmt.Errorf("load peers.yaml (peer %s): %w", p.NodeID, err)
 			}
+		}
+		if len(p.AllowedConversations) > 0 {
+			seen := make(map[string]bool, len(p.AllowedConversations))
+			clean := make([]string, 0, len(p.AllowedConversations))
+			for _, raw := range p.AllowedConversations {
+				cid := strings.TrimSpace(raw)
+				if cid == "" {
+					continue
+				}
+				if strings.ContainsRune(cid, 0) || strings.Contains(cid, "..") || strings.ContainsAny(cid, "/\\") {
+					return nil, fmt.Errorf("load peers.yaml (peer %s): invalid allowed_conversations entry %q", p.NodeID, raw)
+				}
+				if !seen[cid] {
+					seen[cid] = true
+					clean = append(clean, cid)
+				}
+			}
+			p.AllowedConversations = clean
 		}
 	}
 

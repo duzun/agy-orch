@@ -24,11 +24,12 @@ var (
 )
 
 type PeerPolicy struct {
-	Enabled             bool
-	AllowRelay          bool
-	AllowLocalOnly      bool
-	AllowedCapabilities map[string]bool
-	AllowedPaths        []string
+	Enabled              bool
+	AllowRelay           bool
+	AllowLocalOnly       bool
+	AllowedCapabilities  map[string]bool
+	AllowedPaths         []string
+	AllowedConversations map[string]bool
 }
 
 type Engine struct {
@@ -57,12 +58,21 @@ func (e *Engine) SetPeerPolicies(peers map[string]PeerPolicy) {
 				caps[k] = true
 			}
 		}
+		convs := make(map[string]bool, len(pp.AllowedConversations))
+		for k, v := range pp.AllowedConversations {
+			if v {
+				if cid := strings.TrimSpace(k); cid != "" {
+					convs[cid] = true
+				}
+			}
+		}
 		cp[id] = PeerPolicy{
-			Enabled:             pp.Enabled,
-			AllowRelay:          pp.AllowRelay,
-			AllowLocalOnly:      pp.AllowLocalOnly,
-			AllowedCapabilities: caps,
-			AllowedPaths:        normalizeList(pp.AllowedPaths),
+			Enabled:              pp.Enabled,
+			AllowRelay:           pp.AllowRelay,
+			AllowLocalOnly:       pp.AllowLocalOnly,
+			AllowedCapabilities:  caps,
+			AllowedPaths:         normalizeList(pp.AllowedPaths),
+			AllowedConversations: convs,
 		}
 	}
 	e.mu.Lock()

@@ -600,6 +600,175 @@ func TestP0WorkspaceAndConversationIsolation(t *testing.T) {
 	}
 }
 
+func TestP0AllowedConversationsPerPeerSharing(t *testing.T) {
+	const (
+		sharedLocalConv   = "conv-shared-local-boss"
+		sharedCLIConv     = "conv-shared-cli-unpersisted"
+		privateLocalConv  = "conv-private-local"
+	)
+
+	// Fake agy echoes the requested --conversation conversation_id if provided, else conv_worker_new.
+	fakeAgyScript := `#!/bin/sh
+CONV="conv_worker_new"
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--conversation" ]; then
+    CONV="$arg"
+    PREV=""
+    continue
+  fi
+  if [ "$arg" = "--conversation" ]; then
+    PREV="--conversation"
+  fi
+done
+echo "{\"type\":\"result\",\"status\":\"SUCCESS\",\"conversation_id\":\"$CONV\",\"text\":\"ok\"}"
+`
+	h := setupP0Harness(t, fakeAgyScript, func(b *config.Bundle) {
+		b.Peers.Peers[0].AllowedPaths = []string{filepath.Join(b.Node.AllowedPaths[0], "peer-a-ws")}
+		b.Peers.Peers[0].AllowedConversations = []string{sharedLocalConv, sharedCLIConv}
+		// peer-b intentionally has NO allowed_conversations
+	})
+
+	_ = h.store.UpsertSession(state.Session{
+		ConversationID: sharedLocalConv,
+		NodeID:         "node-b",
+		Workspace:      h.peerAOnlyWS,
+		Status:         "completed",
+		OwnerPrincipal: "local",
+	})
+	_ = h.store.UpsertSession(state.Session{
+		ConversationID: privateLocalConv,
+		NodeID:         "node-b",
+		Workspace:      h.peerAOnlyWS,
+		Status:         "completed",
+		OwnerPrincipal: "local",
+	})
+
+	waitTaskDone := func(taskID string) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			got, err := h.store.GetTask(taskID)
+			if err == nil && (got.Status == "completed" || got.Status == "failed") {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	// 1. peer-a targeting non-allowlisted local conversation -> 403
+	code, _, raw := submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "non-allowlisted local conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": privateLocalConv,
+			"prompt":          "hello",
+		},
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 for peer-a targeting non-allowlisted local conv, got %d body=%s", code, string(raw))
+	}
+
+	// 2. peer-a targeting explicitly allowlisted local conversation -> 201 allowed, and session stays owned by "local"
+	code, okTask1, raw := submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "allowlisted local conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": sharedLocalConv,
+			"prompt":          "sync with local boss",
+		},
+	})
+	if code != http.StatusCreated || okTask1 == nil {
+		t.Fatalf("expected 201 for peer-a targeting allowlisted local conv, got %d body=%s", code, string(raw))
+	}
+	waitTaskDone(okTask1.TaskID)
+	sess1, err := h.store.GetSession(sharedLocalConv)
+	if err != nil || sess1.OwnerPrincipal != "local" {
+		t.Fatalf("expected allowlisted local session to preserve OwnerPrincipal=local, got sess=%+v err=%v", sess1, err)
+	}
+
+	// 3. peer-a targeting explicitly allowlisted local CLI conversation not yet in sessions table -> 201 allowed,
+	//    and newly upserted session row records OwnerPrincipal="local" (so revoking allowlist revokes access).
+	code, okTask2, raw := submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "allowlisted unpersisted cli conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": sharedCLIConv,
+			"prompt":          "hello cli boss",
+		},
+	})
+	if code != http.StatusCreated || okTask2 == nil {
+		t.Fatalf("expected 201 for peer-a targeting allowlisted unpersisted CLI conv, got %d body=%s", code, string(raw))
+	}
+	waitTaskDone(okTask2.TaskID)
+	sess2, err := h.store.GetSession(sharedCLIConv)
+	if err != nil || sess2.OwnerPrincipal != "local" {
+		t.Fatalf("expected allowlisted unpersisted CLI session to be stored with OwnerPrincipal=local, got sess=%+v err=%v", sess2, err)
+	}
+
+	// 4. Different peer (peer-b, NOT in allowlist) targeting the same shared local conversation -> 403
+	code, _, raw = submitTaskHTTP(t, h.peerBClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-b",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-b"},
+		"capability":     "project.analyze",
+		"description":    "peer-b unauthorized on peer-a allowlisted conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": sharedLocalConv,
+			"prompt":          "should be rejected",
+		},
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 for peer-b not in allowlist, got %d body=%s", code, string(raw))
+	}
+
+	// 5. allowed_paths remains enforced even when conversation_id is allowlisted
+	code, _, raw = submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "disallowed workspace on allowlisted conv",
+		"context": map[string]any{
+			"workspace":       h.allowed, // outside peer-a's narrower peerAOnlyWS allowed_paths
+			"conversation_id": sharedCLIConv,
+			"prompt":          "should fail allowed_paths",
+		},
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 when workspace violates peer allowed_paths even for allowlisted conv, got %d body=%s", code, string(raw))
+	}
+
+	// 6. Approval policy remains enforced even when conversation_id is allowlisted
+	code, appTask, raw := submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.implement",
+		"description":    "approval required on allowlisted conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": sharedLocalConv,
+			"prompt":          "edit files",
+		},
+	})
+	if code != http.StatusAccepted || appTask == nil || appTask.Status != "awaiting_approval" {
+		t.Fatalf("expected 202 awaiting_approval for project.implement on allowlisted conv, got %d task=%+v body=%s", code, appTask, string(raw))
+	}
+}
+
 func TestP0RelayHopAndIdempotencyIsolation(t *testing.T) {
 	h := setupP0Harness(t, "", nil)
 

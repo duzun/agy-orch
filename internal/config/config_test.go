@@ -278,6 +278,28 @@ func TestPeerURLsValidationAndPeerSecurityConfig(t *testing.T) {
 		t.Fatalf("expected Load to reject http:// URL in peers.yaml")
 	}
 
+	// Load trims & deduplicates allowed_conversations and rejects traversal characters
+	okPeers := "peers:\n  - node_id: node-b\n    enabled: true\n    urls:\n      - https://203.0.113.10:17421\n    allowed_conversations:\n      - \" conv-shared-1 \"\n      - conv-shared-1\n      - conv-shared-2\n"
+	if err := os.WriteFile(filepath.Join(tmp, "peers.yaml"), []byte(okPeers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedBundle, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load valid allowed_conversations: %v", err)
+	}
+	gotConvs := loadedBundle.Peers.Peers[0].AllowedConversations
+	if len(gotConvs) != 2 || gotConvs[0] != "conv-shared-1" || gotConvs[1] != "conv-shared-2" {
+		t.Fatalf("unexpected normalized allowed_conversations: %v", gotConvs)
+	}
+
+	badConvPeers := "peers:\n  - node_id: node-b\n    enabled: true\n    allowed_conversations:\n      - \"../escape\"\n"
+	if err := os.WriteFile(filepath.Join(tmp, "peers.yaml"), []byte(badConvPeers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to reject invalid allowed_conversations entry")
+	}
+
 	// PeerSecurityConfig normalizes bare IP and CIDR and rejects malformed CIDRs
 	norm, err := (PeerSecurityConfig{AllowedCIDRs: []string{"203.0.113.10", "10.0.0.0/24"}}).Normalized()
 	if err != nil {

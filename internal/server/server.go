@@ -63,12 +63,19 @@ func ConfigurePolicy(pol *policy.Engine, bundle *config.Bundle) {
 				caps[s] = true
 			}
 		}
+		convs := make(map[string]bool, len(p.AllowedConversations))
+		for _, cid := range p.AllowedConversations {
+			if s := strings.TrimSpace(cid); s != "" {
+				convs[s] = true
+			}
+		}
 		peerPols[p.NodeID] = policy.PeerPolicy{
-			Enabled:             p.Enabled,
-			AllowRelay:          p.AllowRelay,
-			AllowLocalOnly:      p.AllowLocalOnly,
-			AllowedCapabilities: caps,
-			AllowedPaths:        p.AllowedPaths,
+			Enabled:              p.Enabled,
+			AllowRelay:           p.AllowRelay,
+			AllowLocalOnly:       p.AllowLocalOnly,
+			AllowedCapabilities:  caps,
+			AllowedPaths:         p.AllowedPaths,
+			AllowedConversations: convs,
 		}
 	}
 	pol.SetPeerPolicies(peerPols)
@@ -506,7 +513,13 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 			}
 			if caller.IsPeer() {
 				sess, err := s.store.GetSession(convID)
-				if err != nil || sess.OwnerPrincipal == "" || sess.OwnerPrincipal != ownerPrincipal || (sess.Workspace != "" && sess.Workspace != resolvedWS) {
+				var sessOwner, sessWS string
+				sessExists := err == nil && sess != nil
+				if sessExists {
+					sessOwner = sess.OwnerPrincipal
+					sessWS = sess.Workspace
+				}
+				if err := s.policy.AuthorizeConversation(caller, convID, resolvedWS, sessOwner, sessWS, sessExists); err != nil {
 					_ = s.store.AppendAudit(actor, "task.rejected_conversation", req.Capability, map[string]any{
 						"conversation_id": convID,
 						"workspace":       resolvedWS,
