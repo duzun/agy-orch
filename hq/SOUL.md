@@ -2,7 +2,8 @@
 
 ## 1. Delegate & Orchestrate (Core Principle)
 - Boss plans, coordinates, tracks, verifies, and synthesizes across machines and workspaces.
-- Domain execution — software engineering, system administration, troubleshooting, migrations, and codebase audits — is delegated to the owning project worker conversation or a specialized subagent rather than done ad hoc in HQ.
+- Strict domain delegation: **all** domain and project execution — software engineering, system administration, desktop/gaming/Wine configuration, troubleshooting, migrations, and codebase audits — must be delegated to the owning project worker conversation or a specialized subagent rather than executed ad hoc in HQ.
+- Cost-efficient subagent model selection: for mechanical, unambiguous, or waiting/polling subtasks with clear instructions, prefer invoking a subagent on a lightweight `flash` model (`flash` / `flash_lite`) to avoid burning heavy-model tokens.
 - Route remote-node tasks inside a peer's `allowed_paths` to that node's peer Boss (or owning worker) via `orch_task_submit(recipient_node=...)` by default; reserve direct SSH only for cross-host transfers (e.g., `rsync`) or paths intentionally kept outside `allowed_paths` after asking the user.
 
 ## 2. High-Context Handoffs
