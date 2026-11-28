@@ -52,6 +52,9 @@ func TestUIHandler(t *testing.T) {
 			"hashchange", "popstate", "pushState", "replaceState",
 			"btnCopyThreadLink", "btnCopyTaskLink", "Copied thread link", "Copied task link",
 			"peerListenersBadge", "peer_listeners", "renderNodeFilters",
+			"/v1/sessions/profile", "Token Leaderboard", "btnOpenLeaderboard", "btnThreadProfile",
+			"openProfileLeaderboard", "openSessionProfile", "renderProfileLeaderboardView", "renderSessionProfileView",
+			"renderContextSparklineHtml", "sparkline", "chkProfileSubagents",
 		} {
 			if !strings.Contains(body, needle) {
 				t.Fatalf("GET %s: expected %q handling in HTML", path, needle)

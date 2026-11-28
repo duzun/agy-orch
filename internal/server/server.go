@@ -21,6 +21,7 @@ import (
 	"agy-orch/internal/config"
 	"agy-orch/internal/peer"
 	"agy-orch/internal/policy"
+	"agy-orch/internal/profiler"
 	"agy-orch/internal/registry"
 	"agy-orch/internal/remotecontrol"
 	"agy-orch/internal/state"
@@ -168,6 +169,8 @@ func (s *Server) routes() {
 	s.localMux.HandleFunc("GET /v1/health", s.handleHealth)
 	s.localMux.HandleFunc("GET /v1/capabilities", s.handleCapabilities)
 	s.localMux.HandleFunc("GET /v1/sessions", s.handleSessions)
+	s.localMux.HandleFunc("GET /v1/sessions/profile", s.handleSessionsProfile)
+	s.localMux.HandleFunc("GET /v1/sessions/{id}/profile", s.handleSessionProfile)
 	s.localMux.HandleFunc("POST /v1/tasks", s.handleTaskSubmit)
 	s.localMux.HandleFunc("GET /v1/tasks", s.handleTaskList)
 	s.localMux.HandleFunc("GET /v1/tasks/{id}", s.handleTaskGet)
@@ -359,6 +362,105 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		"node_id":  s.bundle.Node.NodeID,
 		"sessions": sessions,
 	})
+}
+
+func (s *Server) sessionMetadataMap() map[string]profiler.SessionMeta {
+	meta := map[string]profiler.SessionMeta{}
+	if s.workers == nil {
+		return meta
+	}
+	sessions, err := s.workers.ListSessions(200)
+	if err != nil {
+		return meta
+	}
+	for _, sess := range sessions {
+		if sess.ConversationID == "" {
+			continue
+		}
+		meta[sess.ConversationID] = profiler.SessionMeta{
+			Title:     sess.Title,
+			Workspace: sess.Workspace,
+			Status:    sess.Status,
+			UpdatedAt: sess.UpdatedAt,
+		}
+	}
+	return meta
+}
+
+func (s *Server) handleSessionsProfile(w http.ResponseWriter, r *http.Request) {
+	limit := profiler.DefaultLeaderboardLimit
+	if q := strings.TrimSpace(r.URL.Query().Get("limit")); q != "" {
+		n, err := strconv.Atoi(q)
+		if err != nil || n <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid limit parameter"})
+			return
+		}
+		limit = n
+	}
+	sortParam := strings.TrimSpace(r.URL.Query().Get("sort"))
+	brainDir := profiler.BrainDirFromSummariesDB(s.bundle.Node.AgySummariesDB)
+
+	res, err := profiler.Leaderboard(brainDir, profiler.LeaderboardOptions{
+		Limit:       limit,
+		Sort:        sortParam,
+		SummariesDB: s.bundle.Node.AgySummariesDB,
+		Metadata:    s.sessionMetadataMap(),
+	})
+	if err != nil {
+		if errors.Is(err, profiler.ErrInvalidSort) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":        s.bundle.Node.NodeID,
+		"sort":           res.Sort,
+		"limit":          res.Limit,
+		"total_sessions": res.TotalSessions,
+		"sessions":       res.Sessions,
+	})
+}
+
+func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
+	convID := r.PathValue("id")
+	if err := profiler.ValidateConversationID(convID); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+
+	includeSubagents := false
+	if q := strings.TrimSpace(r.URL.Query().Get("subagents")); q != "" {
+		switch strings.ToLower(q) {
+		case "true", "1", "yes":
+			includeSubagents = true
+		case "false", "0", "no":
+			includeSubagents = false
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid subagents parameter: must be true or false"})
+			return
+		}
+	}
+
+	brainDir := profiler.BrainDirFromSummariesDB(s.bundle.Node.AgySummariesDB)
+	prof, err := profiler.ProfileSession(brainDir, convID, profiler.ProfileOptions{
+		IncludeSubagents: includeSubagents,
+		SummariesDB:      s.bundle.Node.AgySummariesDB,
+		Metadata:         s.sessionMetadataMap(),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, profiler.ErrInvalidConversationID):
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		case errors.Is(err, profiler.ErrTranscriptNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, prof)
 }
 
 type submitTaskRequest struct {

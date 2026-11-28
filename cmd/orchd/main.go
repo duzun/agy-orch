@@ -65,7 +65,7 @@ Subcommands:
   serve   Start the local HTTP JSON daemon (127.0.0.1:7420) and optional mTLS peer listener
   mcp     Start the stdio MCP server forwarding to local orchd
   ctl     Local control & emergency kill-switch CLI:
-            health | capabilities | sessions | peers | peer-capabilities |
+            health | capabilities | sessions | profile | peers | peer-capabilities |
             rc-status | rc-restart | tasks | status | submit | approve |
             cancel | stop-all | audit | ca-init | cert-issue | cert-info`)
 }
@@ -226,7 +226,7 @@ func runCtl(args []string) error {
 		return err
 	}
 	if len(args) < 1 {
-		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|peers|peer-capabilities|rc-status|rc-restart|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
+		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -338,6 +338,8 @@ func runCtl(args []string) error {
 		return ctlCall(baseURL, bundle.LocalToken, "GET", "/v1/capabilities", nil)
 	case "sessions":
 		return ctlCall(baseURL, bundle.LocalToken, "GET", "/v1/sessions", nil)
+	case "profile":
+		return runCtlProfile(ctlStdout, baseURL, bundle.LocalToken, rest)
 	case "peers":
 		return ctlCall(baseURL, bundle.LocalToken, "GET", "/v1/peers", nil)
 	case "peer-capabilities":

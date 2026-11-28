@@ -910,6 +910,156 @@
   }
   .toast.show { opacity: 1; transform: translateY(0); }
 
+  /* Token & Context Profiler */
+  .sessions-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px 8px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+  .session-item-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .profile-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+  }
+  .profile-kpi-grid .stat-val {
+    font-size: 18px;
+  }
+  .profile-table-wrap {
+    overflow-x: auto;
+  }
+  .profile-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  .profile-table th,
+  .profile-table td {
+    padding: 7px 9px;
+    border-bottom: 1px solid rgba(45, 53, 66, 0.65);
+    text-align: left;
+    vertical-align: middle;
+  }
+  .profile-table th {
+    color: var(--text-muted);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  .profile-table td.num,
+  .profile-table th.num {
+    text-align: right;
+    white-space: nowrap;
+  }
+  .profile-table tr:last-child td { border-bottom: none; }
+  .profile-table tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
+  .profile-cell-main {
+    font-family: var(--sans);
+    font-size: 12.5px;
+    color: var(--text);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .profile-cell-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .sparkline-legend {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 10px;
+  }
+  .spark-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .sparkline {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 116px;
+    padding: 8px 6px 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-x: auto;
+  }
+  .spark-col {
+    flex: 1 0 10px;
+    max-width: 28px;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: stretch;
+  }
+  .spark-bar {
+    width: 100%;
+    min-height: 2px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    border-radius: 3px 3px 0 0;
+    overflow: hidden;
+    background: rgba(88, 166, 255, 0.16);
+  }
+  .spark-bar.checkpoint {
+    outline: 1px solid var(--warn);
+  }
+  .spark-seg-uncached { background: var(--warn); width: 100%; }
+  .spark-seg-cache { background: var(--accent); width: 100%; }
+  .hint-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .hint-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    font-size: 12.5px;
+    color: var(--text);
+  }
+  .hint-item.warn { border-left-color: var(--warn); }
+  .profile-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
   @media (max-width: 820px) {
     .workspace { flex-direction: column; }
     aside.sidebar { width: 100%; max-width: none; height: 38vh; border-right: none; border-bottom: 1px solid var(--border); }
@@ -1054,9 +1204,16 @@
     taskDetails: {},       // taskId -> { task, events, approval, synced_from }
     liveBuffers: {},       // taskId -> { text, thought, chips: [], seenEventKeys: Set, fallbackNote: '' }
     sidebarTab: 'threads', // 'threads' | 'tasks' | 'sessions'
-    viewMode: 'empty',     // 'empty' | 'thread' | 'task'
+    viewMode: 'empty',     // 'empty' | 'thread' | 'task' | 'profile-leaderboard' | 'profile-session'
     selectedConvId: null,
     selectedTaskId: null,
+    selectedProfileConvId: null,
+    profileSort: 'uncached',
+    profileIncludeSubagents: true,
+    profileLeaderboard: null,
+    profileLeaderboardLoading: false,
+    profileLeaderboardError: '',
+    profileSessions: {},   // convId -> { data, loading, error, subagents }
     composerDrafts: {},    // key -> draft string
     composerNode: {},      // key -> target node
     composerCap: {},       // key -> capability
@@ -1243,6 +1400,31 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function fmtTok(n) {
+    const val = Number(n || 0);
+    const abs = Math.abs(val);
+    const sign = val < 0 ? '-' : '';
+    if (abs >= 1e6) return sign + (abs / 1e6).toFixed(2) + 'M';
+    if (abs >= 1e4) return sign + (abs / 1e3).toFixed(1) + 'k';
+    if (abs >= 1e3) return sign + (abs / 1e3).toFixed(2) + 'k';
+    return sign + String(Math.round(abs));
+  }
+
+  function fmtBytes(n) {
+    const val = Number(n || 0);
+    if (val >= 1024 * 1024) return (val / (1024 * 1024)).toFixed(1) + ' MiB';
+    if (val >= 1024) return (val / 1024).toFixed(1) + ' KiB';
+    return val + ' B';
+  }
+
+  function cacheHitBadgeHtml(pct) {
+    const p = Number(pct || 0);
+    let cls = 'badge-status-failed';
+    if (p >= 70) cls = 'badge-status-completed';
+    else if (p >= 40) cls = 'badge-status-awaiting_approval';
+    return `<span class="badge ${cls}">${p.toFixed(1)}%</span>`;
   }
 
   function refreshRelativeTimes(root) {
@@ -2043,6 +2225,8 @@
       const sig = JSON.stringify([
         'sessions',
         state.search,
+        state.viewMode,
+        state.selectedProfileConvId || '',
         filteredSessions.map((s) => [s.conversation_id || '', s.status || '', s.updated_at || '', s.title || '', s.task_id || '', s.node_id || '', s.source || '']),
       ]);
       if (sig === state.lastSidebarSig) {
@@ -2050,15 +2234,23 @@
         return;
       }
       state.lastSidebarSig = sig;
+      const toolbarHtml = `
+        <div class="sessions-toolbar">
+          <span class="profile-cell-sub">${filteredSessions.length} session${filteredSessions.length === 1 ? '' : 's'}</span>
+          <button class="btn btn-sm ${state.viewMode === 'profile-leaderboard' ? 'btn-accent' : ''}" id="btnOpenLeaderboard" type="button">Token Leaderboard</button>
+        </div>`;
       if (!filteredSessions.length) {
-        listEl.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text-dim);font-size:12px;">No matching sessions.</div>';
+        listEl.innerHTML = toolbarHtml + '<div style="padding:20px;text-align:center;color:var(--text-dim);font-size:12px;">No matching sessions.</div>';
+        const lbBtnEmpty = $('btnOpenLeaderboard');
+        if (lbBtnEmpty) lbBtnEmpty.addEventListener('click', () => openProfileLeaderboard());
         return;
       }
-      listEl.innerHTML = filteredSessions.map((s) => {
+      listEl.innerHTML = toolbarHtml + filteredSessions.map((s) => {
         const node = s.node_id || state.localNode || 'local';
         const title = s.title || s.workspace || s.conversation_id;
+        const selected = state.viewMode === 'profile-session' && state.selectedProfileConvId === s.conversation_id ? ' selected' : '';
         return `
-          <button class="task-item" type="button" data-sess-conv="${escapeHtml(s.conversation_id || '')}" data-sess-ws="${escapeHtml(s.workspace || '')}" data-sess-node="${escapeHtml(node)}">
+          <div class="task-item${selected}" role="button" tabindex="0" data-sess-conv="${escapeHtml(s.conversation_id || '')}" data-sess-ws="${escapeHtml(s.workspace || '')}" data-sess-node="${escapeHtml(node)}">
             <div class="task-item-top">
               <div class="task-item-badges">
                 <span class="badge ${nodeBadgeClass(node)}">${escapeHtml(node)}</span>
@@ -2068,22 +2260,40 @@
               <span class="tl-time" data-rel-iso="${escapeHtml(s.updated_at || '')}">${escapeHtml(formatRelTime(s.updated_at))}</span>
             </div>
             <div class="task-item-title">${escapeHtml(title)}</div>
-            <div class="task-item-meta">
-              <span>${escapeHtml((s.conversation_id || '').slice(0, 12))}</span>
-              <span>${escapeHtml(s.task_id || 'click to prompt')}</span>
+            <div class="session-item-footer">
+              <div class="task-item-meta" style="flex:1;min-width:0;">
+                <span>${escapeHtml((s.conversation_id || '').slice(0, 12))}</span>
+                <span>${escapeHtml(s.task_id || 'click to prompt')}</span>
+              </div>
+              ${s.conversation_id ? `<button class="btn btn-sm" type="button" data-sess-profile="${escapeHtml(s.conversation_id)}" title="Inspect context &amp; token profile">Profile</button>` : ''}
             </div>
-          </button>`;
+          </div>`;
       }).join('');
-      listEl.querySelectorAll('[data-sess-conv]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const cid = btn.dataset.sessConv;
-          const ws = btn.dataset.sessWs;
-          const node = btn.dataset.sessNode;
+      const lbBtn = $('btnOpenLeaderboard');
+      if (lbBtn) lbBtn.addEventListener('click', () => openProfileLeaderboard());
+      listEl.querySelectorAll('[data-sess-profile]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openSessionProfile(btn.dataset.sessProfile);
+        });
+      });
+      listEl.querySelectorAll('[data-sess-conv]').forEach((row) => {
+        const openRow = () => {
+          const cid = row.dataset.sessConv;
+          const ws = row.dataset.sessWs;
+          const node = row.dataset.sessNode;
           const hasTasks = cid && state.tasks.some((t) => t.conversation_id === cid);
           if (hasTasks) {
             selectThread(cid);
           } else {
             openNewPromptModal({ node, workspace: ws, convId: cid });
+          }
+        };
+        row.addEventListener('click', openRow);
+        row.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openRow();
           }
         });
       });
@@ -2617,6 +2827,25 @@
         t.result || null,
       ]);
     }
+    if (state.viewMode === 'profile-leaderboard') {
+      const lb = state.profileLeaderboard;
+      return JSON.stringify([
+        'profile-leaderboard',
+        state.profileSort,
+        state.profileLeaderboardLoading,
+        state.profileLeaderboardError,
+        lb ? [lb.sort, lb.total_sessions, (lb.sessions || []).length] : null,
+      ]);
+    }
+    if (state.viewMode === 'profile-session' && state.selectedProfileConvId) {
+      const entry = state.profileSessions[state.selectedProfileConvId];
+      return JSON.stringify([
+        'profile-session',
+        state.selectedProfileConvId,
+        state.profileIncludeSubagents,
+        entry ? [entry.loading, entry.error || '', entry.subagents, entry.data && entry.data.totals] : null,
+      ]);
+    }
     return '';
   }
 
@@ -2636,6 +2865,10 @@
       preserveScrollAndFocus(() => renderThreadView(state.selectedConvId));
     } else if (state.viewMode === 'task' && state.selectedTaskId) {
       preserveScrollAndFocus(() => renderTaskView(state.selectedTaskId));
+    } else if (state.viewMode === 'profile-leaderboard') {
+      renderProfileLeaderboardView();
+    } else if (state.viewMode === 'profile-session' && state.selectedProfileConvId) {
+      renderSessionProfileView(state.selectedProfileConvId);
     } else if (state.viewMode === 'empty') {
       renderEmptyView();
     }
@@ -2733,6 +2966,7 @@
             </div>
           </div>
           <div class="detail-actions">
+            <button class="btn btn-sm" id="btnThreadProfile" type="button" title="Inspect context &amp; token profile">Profile / Tokens</button>
             <button class="btn btn-sm" id="btnCopyThreadLink" type="button" title="Copy direct link to this thread">Copy link</button>
             ${latest ? '<button class="btn btn-sm" id="btnThreadLatestTask" type="button">Latest Task Inspector</button>' : ''}
           </div>
@@ -2742,6 +2976,10 @@
       ${buildComposerHtml(composerKey, defaultNode, defaultCap, th.workspace, convId, activeTask)}
     `;
 
+    const profileThreadBtn = $('btnThreadProfile');
+    if (profileThreadBtn) {
+      profileThreadBtn.addEventListener('click', () => openSessionProfile(convId));
+    }
     const copyThreadBtn = $('btnCopyThreadLink');
     if (copyThreadBtn) {
       copyThreadBtn.addEventListener('click', () => copyTextToClipboard(buildDeepLinkUrl('thread', convId), 'Copied thread link'));
@@ -3030,6 +3268,440 @@
     } catch {}
   }
 
+  async function loadProfileLeaderboard(sortOverride) {
+    if (sortOverride) state.profileSort = sortOverride;
+    state.profileLeaderboardLoading = true;
+    state.profileLeaderboardError = '';
+    if (state.viewMode === 'profile-leaderboard') renderMain(true);
+    try {
+      const q = new URLSearchParams({ limit: '30', sort: state.profileSort });
+      const data = await apiFetch('/v1/sessions/profile?' + q.toString());
+      state.profileLeaderboard = data;
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        state.profileLeaderboardError = err.message;
+      }
+    } finally {
+      state.profileLeaderboardLoading = false;
+      if (state.viewMode === 'profile-leaderboard') renderMain(true);
+    }
+  }
+
+  function openProfileLeaderboard() {
+    applySidebarTabUI('sessions');
+    state.viewMode = 'profile-leaderboard';
+    state.selectedProfileConvId = null;
+    renderSidebar();
+    renderMain(true);
+    loadProfileLeaderboard();
+  }
+
+  async function loadSessionProfile(convId, includeSubagents = state.profileIncludeSubagents) {
+    if (!convId) return;
+    state.profileSessions[convId] = {
+      data: (state.profileSessions[convId] && state.profileSessions[convId].data) || null,
+      loading: true,
+      error: '',
+      subagents: Boolean(includeSubagents),
+    };
+    if (state.viewMode === 'profile-session' && state.selectedProfileConvId === convId) {
+      renderMain(true);
+    }
+    try {
+      const path = `/v1/sessions/${encodeURIComponent(convId)}/profile?subagents=${includeSubagents ? 'true' : 'false'}`;
+      const data = await apiFetch(path);
+      state.profileSessions[convId] = { data, loading: false, error: '', subagents: Boolean(includeSubagents) };
+    } catch (err) {
+      if (err.message !== 'unauthorized') {
+        state.profileSessions[convId] = { data: null, loading: false, error: err.message, subagents: Boolean(includeSubagents) };
+      }
+    }
+    if (state.viewMode === 'profile-session' && state.selectedProfileConvId === convId) {
+      renderMain(true);
+    }
+  }
+
+  function openSessionProfile(convId) {
+    if (!convId) return;
+    state.viewMode = 'profile-session';
+    state.selectedProfileConvId = convId;
+    renderSidebar();
+    renderMain(true);
+    loadSessionProfile(convId, state.profileIncludeSubagents);
+  }
+
+  function renderContextSparklineHtml(timeline, peak) {
+    const items = Array.isArray(timeline) ? timeline : [];
+    if (!items.length) {
+      return '<div style="color:var(--text-dim);font-size:12.5px;">No planner turns recorded.</div>';
+    }
+    const maxCtx = Math.max(Number(peak || 0), ...items.map((t) => Number(t.total_context_tokens || 0)), 1);
+    const bars = items.map((t) => {
+      const total = Number(t.total_context_tokens || 0);
+      const cache = Number(t.cache_read_tokens || 0);
+      const uncached = Number(t.uncached_input_tokens || 0);
+      const hPct = Math.max(3, Math.round((total / maxCtx) * 100));
+      const cachePct = total > 0 ? Math.round((cache / total) * 100) : 0;
+      const uncachedPct = Math.max(0, 100 - cachePct);
+      const deltaStr = t.context_delta ? `${t.context_delta > 0 ? '+' : ''}${fmtTok(t.context_delta)}` : '0';
+      const toolsStr = Array.isArray(t.tool_names) && t.tool_names.length ? `\nTools: ${t.tool_names.join(', ')}` : '';
+      const tip = `Turn ${t.turn} (step ${t.step_index}) · ${t.is_checkpoint ? 'CHECKPOINT' : (t.model || 'model')}\nTotal ctx: ${fmtTok(total)} (delta ${deltaStr})\nUncached: ${fmtTok(uncached)} · Cache read: ${fmtTok(cache)} · Output: ${fmtTok(t.output_tokens)}${toolsStr}`;
+      return `
+        <div class="spark-col" title="${escapeHtml(tip)}">
+          <div class="spark-bar${t.is_checkpoint ? ' checkpoint' : ''}" style="height:${hPct}%;">
+            ${uncachedPct > 0 ? `<div class="spark-seg-uncached" style="height:${uncachedPct}%;"></div>` : ''}
+            ${cachePct > 0 ? `<div class="spark-seg-cache" style="height:${cachePct}%;"></div>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+    return `
+      <div class="sparkline-legend">
+        <span><span class="spark-swatch" style="background:var(--accent);"></span>Cache read</span>
+        <span><span class="spark-swatch" style="background:var(--warn);"></span>Uncached input</span>
+        <span>Peak: <strong>${escapeHtml(fmtTok(maxCtx))}</strong> across ${items.length} turn${items.length === 1 ? '' : 's'} (hover bars for detail)</span>
+      </div>
+      <div class="sparkline">${bars}</div>`;
+  }
+
+  function renderProfileLeaderboardView() {
+    const pane = $('detailPane');
+    const lb = state.profileLeaderboard;
+    const sessions = (lb && Array.isArray(lb.sessions)) ? lb.sessions : [];
+    const total = lb ? (lb.total_sessions || sessions.length) : 0;
+
+    let bodyHtml = '';
+    if (state.profileLeaderboardLoading && !lb) {
+      bodyHtml = '<div class="running-placeholder"><span class="spinner spinner-lg"></span><span>Scanning local transcripts…</span></div>';
+    } else if (state.profileLeaderboardError) {
+      bodyHtml = `<div class="error-box">${escapeHtml(state.profileLeaderboardError)}</div>`;
+    } else if (!sessions.length) {
+      bodyHtml = '<div class="card"><div class="card-body" style="color:var(--text-muted);font-size:13px;">No local Antigravity transcripts found.</div></div>';
+    } else {
+      bodyHtml = `
+        <section class="card">
+          <div class="card-header">
+            <span>Top Local Sessions (${sessions.length} of ${total})</span>
+            <span>sorted by ${escapeHtml(state.profileSort)}</span>
+          </div>
+          <div class="profile-table-wrap">
+            <table class="profile-table">
+              <thead>
+                <tr>
+                  <th>Session</th>
+                  <th>Models</th>
+                  <th class="num">Turns</th>
+                  <th class="num">Uncached</th>
+                  <th class="num">Cache Read</th>
+                  <th class="num">Cache %</th>
+                  <th class="num">Output</th>
+                  <th class="num">Peak Ctx</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                ${sessions.map((s) => `
+                  <tr>
+                    <td>
+                      <div class="profile-cell-main" title="${escapeHtml(s.title || s.conversation_id)}">${escapeHtml(s.title || s.conversation_id)}</div>
+                      <div class="profile-cell-sub">${escapeHtml(s.conversation_id.slice(0, 12))}${s.subagent_count ? ` · ${s.subagent_count} sub` : ''}</div>
+                    </td>
+                    <td title="${escapeHtml((s.models || []).join(', '))}">${escapeHtml((s.models || []).join(', ') || '-')}</td>
+                    <td class="num">${s.planner_turns}${s.checkpoints ? ` (+${s.checkpoints}c)` : ''}</td>
+                    <td class="num">${escapeHtml(fmtTok(s.uncached_input_tokens))}</td>
+                    <td class="num">${escapeHtml(fmtTok(s.cache_read_tokens))}</td>
+                    <td class="num">${cacheHitBadgeHtml(s.cache_hit_pct)}</td>
+                    <td class="num">${escapeHtml(fmtTok(s.output_tokens))}</td>
+                    <td class="num">${escapeHtml(fmtTok(s.peak_context_tokens))}</td>
+                    <td class="num"><button class="btn btn-sm" type="button" data-open-prof="${escapeHtml(s.conversation_id)}">Profile</button></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </section>`;
+    }
+
+    pane.innerHTML = `
+      <div class="pane-header">
+        <div class="detail-header">
+          <div class="detail-title-group">
+            <div class="detail-badges">
+              <span class="badge ${nodeBadgeClass(state.localNode)}">${escapeHtml(state.localNode || 'local')}</span>
+              <strong>Session Token Leaderboard</strong>
+            </div>
+            <div class="detail-meta-grid">
+              <span><strong>source</strong>local transcript.jsonl profiler</span>
+              <span><strong>sessions</strong>${total}</span>
+            </div>
+          </div>
+          <div class="detail-actions">
+            <button class="pill-btn${state.profileSort === 'uncached' ? ' active' : ''}" data-prof-sort="uncached" type="button">Uncached</button>
+            <button class="pill-btn${state.profileSort === 'total' ? ' active' : ''}" data-prof-sort="total" type="button">Total</button>
+            <button class="pill-btn${state.profileSort === 'output' ? ' active' : ''}" data-prof-sort="output" type="button">Output</button>
+            <button class="btn btn-sm" id="btnRefreshLeaderboard" type="button">Refresh</button>
+          </div>
+        </div>
+      </div>
+      <div class="pane-scroll" id="paneScrollContainer">${bodyHtml}</div>
+    `;
+
+    pane.querySelectorAll('[data-prof-sort]').forEach((b) => {
+      b.addEventListener('click', () => loadProfileLeaderboard(b.dataset.profSort));
+    });
+    const refBtn = $('btnRefreshLeaderboard');
+    if (refBtn) refBtn.addEventListener('click', () => loadProfileLeaderboard());
+    pane.querySelectorAll('[data-open-prof]').forEach((b) => {
+      b.addEventListener('click', () => openSessionProfile(b.dataset.openProf));
+    });
+  }
+
+  function renderSessionProfileView(convId) {
+    const pane = $('detailPane');
+    const entry = state.profileSessions[convId] || { loading: true };
+    const p = entry.data;
+    const hasTasks = state.tasks.some((t) => t.conversation_id === convId);
+
+    let bodyHtml = '';
+    if (entry.loading && !p) {
+      bodyHtml = `<div class="running-placeholder"><span class="spinner spinner-lg"></span><span>Profiling transcript <code>${escapeHtml(convId)}</code>…</span></div>`;
+    } else if (entry.error) {
+      bodyHtml = `<div class="error-box">${escapeHtml(entry.error)}</div>`;
+    } else if (p) {
+      const tot = p.totals || {};
+      const models = Array.isArray(p.models) ? p.models : [];
+      const topTools = Array.isArray(p.top_tool_outputs) ? p.top_tool_outputs : [];
+      const topMsgs = Array.isArray(p.top_messages) ? p.top_messages : [];
+      const repReads = Array.isArray(p.repeated_reads) ? p.repeated_reads : [];
+      const spikes = Array.isArray(p.cache_miss_spikes) ? p.cache_miss_spikes : [];
+      const hints = Array.isArray(p.hints) ? p.hints : [];
+      const subs = Array.isArray(p.subagents) ? p.subagents : [];
+      const rollup = p.rollup || null;
+
+      bodyHtml = `
+        <div class="profile-kpi-grid">
+          <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(tot.total_prompt_tokens))}</div><div class="stat-lbl">Total Prompt Tokens</div></div>
+          <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(tot.uncached_input_tokens))}</div><div class="stat-lbl">Uncached Input</div></div>
+          <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(tot.cache_read_tokens))}</div><div class="stat-lbl">Cache Read (${Number(tot.cache_hit_pct || 0).toFixed(1)}%)</div></div>
+          <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(tot.output_tokens))}</div><div class="stat-lbl">Output Tokens</div></div>
+          <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(tot.peak_context_tokens))}</div><div class="stat-lbl">Peak Context</div></div>
+          <div class="stat-card"><div class="stat-val">${tot.planner_turns || 0} / ${tot.checkpoints || 0}</div><div class="stat-lbl">Turns / Checkpoints</div></div>
+        </div>
+
+        ${hints.length ? `
+          <section class="card">
+            <div class="card-header"><span>Optimization Hints (${hints.length})</span><span>derived from transcript</span></div>
+            <div class="card-body">
+              <div class="hint-list">
+                ${hints.map((h) => `
+                  <div class="hint-item ${h.severity === 'warn' ? 'warn' : ''}">
+                    <span class="badge ${h.severity === 'warn' ? 'badge-status-awaiting_approval' : 'badge-cap'}">${escapeHtml(h.severity || 'info')}</span>
+                    <span>${escapeHtml(h.message)}</span>
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+          </section>` : ''}
+
+        <section class="card">
+          <div class="card-header"><span>Per-Turn Context Growth</span><span>${(p.timeline || []).length} steps</span></div>
+          <div class="card-body">${renderContextSparklineHtml(p.timeline, tot.peak_context_tokens)}</div>
+        </section>
+
+        ${models.length ? `
+          <section class="card">
+            <div class="card-header"><span>Per-Model Breakdown</span><span>${models.length} model${models.length === 1 ? '' : 's'}</span></div>
+            <div class="profile-table-wrap">
+              <table class="profile-table">
+                <thead>
+                  <tr><th>Model</th><th class="num">Turns</th><th class="num">Uncached</th><th class="num">Cache Read</th><th class="num">Total Prompt</th><th class="num">Cache %</th><th class="num">Output</th></tr>
+                </thead>
+                <tbody>
+                  ${models.map((m) => `
+                    <tr>
+                      <td>${escapeHtml(m.model)}</td>
+                      <td class="num">${m.turns}</td>
+                      <td class="num">${escapeHtml(fmtTok(m.uncached_input_tokens))}</td>
+                      <td class="num">${escapeHtml(fmtTok(m.cache_read_tokens))}</td>
+                      <td class="num">${escapeHtml(fmtTok(m.total_prompt_tokens))}</td>
+                      <td class="num">${cacheHitBadgeHtml(m.cache_hit_pct)}</td>
+                      <td class="num">${escapeHtml(fmtTok(m.output_tokens))}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>` : ''}
+
+        <section class="card">
+          <div class="card-header"><span>Top Context Bloat Hotspots</span><span>${topTools.length} tool outputs</span></div>
+          <div class="profile-table-wrap">
+            ${topTools.length ? `
+              <table class="profile-table">
+                <thead>
+                  <tr><th>Step</th><th>Tool</th><th>Target</th><th class="num">Size</th><th class="num">Est. Tok</th><th>Flags</th></tr>
+                </thead>
+                <tbody>
+                  ${topTools.slice(0, 12).map((h) => `
+                    <tr>
+                      <td>#${h.step_index}</td>
+                      <td>${escapeHtml(h.tool_name || 'unknown')}</td>
+                      <td><div class="profile-cell-main" title="${escapeHtml(h.target || '')}">${escapeHtml(h.target || '-')}</div></td>
+                      <td class="num">${escapeHtml(fmtBytes(h.bytes))}</td>
+                      <td class="num">${escapeHtml(fmtTok(h.est_tokens))}</td>
+                      <td>${h.truncated ? '<span class="badge badge-status-awaiting_approval">truncated</span>' : ''}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>` : '<div class="card-body" style="color:var(--text-dim);font-size:12.5px;">No tool output hotspots recorded.</div>'}
+          </div>
+        </section>
+
+        ${topMsgs.length ? `
+          <section class="card">
+            <div class="card-header"><span>Largest User / System Messages</span><span>${topMsgs.length}</span></div>
+            <div class="profile-table-wrap">
+              <table class="profile-table">
+                <thead><tr><th>Step</th><th>Type</th><th>Snippet</th><th class="num">Size</th><th class="num">Est. Tok</th></tr></thead>
+                <tbody>
+                  ${topMsgs.slice(0, 6).map((m) => `
+                    <tr>
+                      <td>#${m.step_index}</td>
+                      <td>${escapeHtml(m.tool_name || m.kind)}</td>
+                      <td><div class="profile-cell-main" title="${escapeHtml(m.target || '')}">${escapeHtml(m.target || '-')}</div></td>
+                      <td class="num">${escapeHtml(fmtBytes(m.bytes))}</td>
+                      <td class="num">${escapeHtml(fmtTok(m.est_tokens))}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>` : ''}
+
+        ${repReads.length ? `
+          <section class="card">
+            <div class="card-header"><span>Repeated File Reads</span><span>${repReads.length} file${repReads.length === 1 ? '' : 's'}</span></div>
+            <div class="profile-table-wrap">
+              <table class="profile-table">
+                <thead><tr><th class="num">Count</th><th class="num">Total Size</th><th class="num">Est. Tok</th><th>Path</th></tr></thead>
+                <tbody>
+                  ${repReads.map((r) => `
+                    <tr>
+                      <td class="num">${r.count}x</td>
+                      <td class="num">${escapeHtml(fmtBytes(r.total_bytes))}</td>
+                      <td class="num">${escapeHtml(fmtTok(r.est_tokens))}</td>
+                      <td><div class="profile-cell-main" title="${escapeHtml(r.path)}">${escapeHtml(r.path)}</div></td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>` : ''}
+
+        ${spikes.length ? `
+          <section class="card">
+            <div class="card-header"><span>Cache-Miss Spikes (cache_read=0, input&gt;=10k)</span><span>${spikes.length}</span></div>
+            <div class="profile-table-wrap">
+              <table class="profile-table">
+                <thead><tr><th>Turn</th><th>Step</th><th>Model</th><th class="num">Uncached Input</th><th>After Checkpoint</th></tr></thead>
+                <tbody>
+                  ${spikes.map((sp) => `
+                    <tr>
+                      <td>${sp.turn}</td>
+                      <td>#${sp.step_index}</td>
+                      <td>${escapeHtml(sp.model || '-')}</td>
+                      <td class="num">${escapeHtml(fmtTok(sp.input_tokens))}</td>
+                      <td>${sp.after_checkpoint ? '<span class="badge badge-cap">yes</span>' : '<span class="badge badge-status-awaiting_approval">no</span>'}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </section>` : ''}
+
+        ${(rollup || (p.subagent_ids && p.subagent_ids.length)) ? `
+          <section class="card">
+            <div class="card-header">
+              <span>Subagent Tree Rollup</span>
+              <span>${rollup ? `${rollup.session_count} sessions` : `${p.subagent_ids.length} child ID(s) discovered`}</span>
+            </div>
+            <div class="card-body">
+              ${rollup ? `
+                <div class="profile-kpi-grid" style="margin-bottom:12px;">
+                  <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(rollup.total_prompt_tokens))}</div><div class="stat-lbl">Combined Prompt</div></div>
+                  <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(rollup.uncached_input_tokens))}</div><div class="stat-lbl">Combined Uncached</div></div>
+                  <div class="stat-card"><div class="stat-val">${Number(rollup.cache_hit_pct || 0).toFixed(1)}%</div><div class="stat-lbl">Combined Cache %</div></div>
+                  <div class="stat-card"><div class="stat-val">${escapeHtml(fmtTok(rollup.output_tokens))}</div><div class="stat-lbl">Combined Output</div></div>
+                </div>
+                <div class="profile-table-wrap">
+                  <table class="profile-table">
+                    <thead><tr><th>Depth</th><th>Subagent</th><th class="num">Turns</th><th class="num">Uncached</th><th class="num">Cache %</th><th class="num">Output</th><th></th></tr></thead>
+                    <tbody>
+                      ${subs.map((sub) => `
+                        <tr>
+                          <td>L${sub.depth}</td>
+                          <td>
+                            <div class="profile-cell-main">${escapeHtml(sub.title || sub.conversation_id)}</div>
+                            <div class="profile-cell-sub">${escapeHtml(sub.conversation_id.slice(0, 12))}${sub.missing ? ' · missing' : ''}</div>
+                          </td>
+                          <td class="num">${sub.missing ? '-' : (sub.totals ? sub.totals.planner_turns : 0)}</td>
+                          <td class="num">${sub.missing ? '-' : escapeHtml(fmtTok(sub.totals && sub.totals.uncached_input_tokens))}</td>
+                          <td class="num">${sub.missing ? '-' : cacheHitBadgeHtml(sub.totals && sub.totals.cache_hit_pct)}</td>
+                          <td class="num">${sub.missing ? '-' : escapeHtml(fmtTok(sub.totals && sub.totals.output_tokens))}</td>
+                          <td class="num">${sub.missing ? '' : `<button class="btn btn-sm" type="button" data-open-prof="${escapeHtml(sub.conversation_id)}">Profile</button>`}</td>
+                        </tr>
+                      `).join('')}
+                    </tbody>
+                  </table>
+                </div>` : '<div style="color:var(--text-muted);font-size:12.5px;">Enable <strong>Include subagents</strong> above to aggregate child transcripts.</div>'}
+            </div>
+          </section>` : ''}
+      `;
+    }
+
+    pane.innerHTML = `
+      <div class="pane-header">
+        <div class="detail-header">
+          <div class="detail-title-group">
+            <div class="detail-badges">
+              <span class="badge ${nodeBadgeClass(state.localNode)}">${escapeHtml(state.localNode || 'local')}</span>
+              ${p ? cacheHitBadgeHtml(p.totals && p.totals.cache_hit_pct) : ''}
+              <strong>${escapeHtml((p && p.title) || sessionTitleFor(convId) || convId)}</strong>
+            </div>
+            <div class="detail-meta-grid">
+              <span><strong>conv</strong>${escapeHtml(convId)}</span>
+              ${p && p.workspace ? `<span><strong>workspace</strong>${escapeHtml(p.workspace)}</span>` : ''}
+              ${p && p.totals ? `<span><strong>transcript</strong>${escapeHtml(fmtBytes(p.totals.transcript_bytes))} (${p.totals.steps} steps)</span>` : ''}
+            </div>
+          </div>
+          <div class="detail-actions">
+            <label class="profile-toggle"><input type="checkbox" id="chkProfileSubagents"${state.profileIncludeSubagents ? ' checked' : ''}> Include subagents</label>
+            <button class="btn btn-sm" id="btnBackLeaderboard" type="button">← Leaderboard</button>
+            ${hasTasks ? '<button class="btn btn-accent btn-sm" id="btnProfileOpenThread" type="button">Open Thread</button>' : ''}
+            <button class="btn btn-sm" id="btnRefreshProfile" type="button">Refresh</button>
+          </div>
+        </div>
+      </div>
+      <div class="pane-scroll" id="paneScrollContainer">${bodyHtml}</div>
+    `;
+
+    const backBtn = $('btnBackLeaderboard');
+    if (backBtn) backBtn.addEventListener('click', () => openProfileLeaderboard());
+    const refBtn = $('btnRefreshProfile');
+    if (refBtn) refBtn.addEventListener('click', () => loadSessionProfile(convId, state.profileIncludeSubagents));
+    const openThBtn = $('btnProfileOpenThread');
+    if (openThBtn) openThBtn.addEventListener('click', () => selectThread(convId));
+    const chkSub = $('chkProfileSubagents');
+    if (chkSub) {
+      chkSub.addEventListener('change', () => {
+        state.profileIncludeSubagents = chkSub.checked;
+        loadSessionProfile(convId, state.profileIncludeSubagents);
+      });
+    }
+    pane.querySelectorAll('[data-open-prof]').forEach((b) => {
+      b.addEventListener('click', () => openSessionProfile(b.dataset.openProf));
+    });
+  }
+
   async function loadCapabilitiesForNode(nodeId) {
     const target = nodeId || state.localNode || 'local';
     try {
@@ -3273,6 +3945,10 @@
       await loadThreadDetails(state.selectedConvId, !force);
     } else if (state.viewMode === 'task' && state.selectedTaskId) {
       await loadTaskDetail(state.selectedTaskId, !force);
+    } else if (state.viewMode === 'profile-leaderboard') {
+      await loadProfileLeaderboard();
+    } else if (state.viewMode === 'profile-session' && state.selectedProfileConvId) {
+      await loadSessionProfile(state.selectedProfileConvId, state.profileIncludeSubagents);
     }
   }
 
