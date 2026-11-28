@@ -243,3 +243,32 @@ func TestAuthorizeConversationAllowlistAndOwnership(t *testing.T) {
 		t.Fatalf("expected ErrConversationForbidden when session is owned by another peer, got %v", err)
 	}
 }
+
+func TestValidateConversationChainGuards(t *testing.T) {
+	eng := New("node-a", 3, nil, nil, nil)
+
+	// Valid depth 1 -> new child conversation
+	if err := eng.ValidateConversationChain([]string{"conv-coord-1"}, 1, "conv-worker-1", 3); err != nil {
+		t.Fatalf("expected valid chain to pass, got %v", err)
+	}
+	// Self-targeting rejected
+	if err := eng.ValidateConversationChain([]string{"conv-coord-1"}, 1, "conv-coord-1", 3); !errors.Is(err, ErrConversationLoopDetected) {
+		t.Fatalf("expected ErrConversationLoopDetected on self-target, got %v", err)
+	}
+	// Multi-hop cycle (A -> B -> A) rejected
+	if err := eng.ValidateConversationChain([]string{"conv-a", "conv-b"}, 2, "conv-a", 3); !errors.Is(err, ErrConversationLoopDetected) {
+		t.Fatalf("expected ErrConversationLoopDetected on cycle, got %v", err)
+	}
+	// Duplicate entry already in chain rejected
+	if err := eng.ValidateConversationChain([]string{"conv-a", "conv-a"}, 2, "conv-c", 3); !errors.Is(err, ErrConversationLoopDetected) {
+		t.Fatalf("expected ErrConversationLoopDetected on duplicate chain entry, got %v", err)
+	}
+	// Max hops exceeded (depth == max_hops) rejected
+	if err := eng.ValidateConversationChain([]string{"conv-a", "conv-b", "conv-c"}, 3, "conv-d", 3); !errors.Is(err, ErrMaxHopsExceeded) {
+		t.Fatalf("expected ErrMaxHopsExceeded at depth=3 max=3, got %v", err)
+	}
+	// Caller cannot raise max_hops beyond configured hard cap
+	if err := eng.ValidateConversationChain([]string{"conv-a"}, 1, "conv-b", 99); !errors.Is(err, ErrMaxHopsExceeded) {
+		t.Fatalf("expected ErrMaxHopsExceeded when reqMaxHops > Engine.MaxHops, got %v", err)
+	}
+}

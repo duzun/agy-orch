@@ -29,6 +29,7 @@ type acpPool struct {
 	killGrace        time.Duration
 	idleTTL          time.Duration
 	maxWarm          int
+	clientOpts       acpClientOptions
 
 	mu          sync.Mutex
 	client      *acpClient
@@ -39,6 +40,13 @@ type acpPool struct {
 }
 
 func newACPPool(agyBin, summariesDB string, killGrace, idleTTL time.Duration, maxWarm int) *acpPool {
+	return newACPPoolWithOptions(agyBin, summariesDB, killGrace, idleTTL, maxWarm, acpClientOptions{
+		env:                          SanitizedWorkerEnv(),
+		includeDefaultCustomizations: false,
+	})
+}
+
+func newACPPoolWithOptions(agyBin, summariesDB string, killGrace, idleTTL time.Duration, maxWarm int, opts acpClientOptions) *acpPool {
 	if idleTTL <= 0 {
 		idleTTL = 25 * time.Second
 	}
@@ -58,6 +66,7 @@ func newACPPool(agyBin, summariesDB string, killGrace, idleTTL time.Duration, ma
 		killGrace:        killGrace,
 		idleTTL:          idleTTL,
 		maxWarm:          maxWarm,
+		clientOpts:       opts,
 		sessions:         make(map[string]*acpWarmSession),
 	}
 }
@@ -124,7 +133,7 @@ func (p *acpPool) ensureClientLocked(ctx context.Context) (*acpClient, error) {
 		s.closed = true
 		delete(p.sessions, cid)
 	}
-	c, err := startACPClient(ctx, p.agyBin, p.killGrace)
+	c, err := startACPClientWithOptions(ctx, p.agyBin, p.killGrace, p.clientOpts)
 	if err != nil {
 		return nil, err
 	}

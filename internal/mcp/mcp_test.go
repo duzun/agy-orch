@@ -119,3 +119,34 @@ func TestMCPRefusesInsideIsolatedWorker(t *testing.T) {
 		t.Fatalf("expected no JSON-RPC response written when isolated, got %q", out.String())
 	}
 }
+
+func TestMCPTaskSubmitPropagatesCoordinatorChainHeaders(t *testing.T) {
+	const token = "mcp-chain-token"
+	var gotChain, gotDepth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/tasks" && r.Method == http.MethodPost {
+			gotChain = r.Header.Get("X-Orch-Chain-Conversations")
+			gotDepth = r.Header.Get("X-Orch-Chain-Depth")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"task":{"task_id":"tsk_chain_1","status":"queued"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	t.Setenv(config.EnvWorkerIsolated, "")
+	t.Setenv(config.EnvChainConversations, "conv-coord-1")
+	t.Setenv(config.EnvChainDepth, "1")
+
+	var out bytes.Buffer
+	bridge := NewBridge(ts.URL, token, "node-a")
+	req := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"orch_task_submit","arguments":{"capability":"git.status"}}}` + "\n"
+	if err := bridge.ServeStdio(strings.NewReader(req), &out); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	if gotChain != "conv-coord-1" || gotDepth != "1" {
+		t.Fatalf("expected coordinator chain headers forwarded, got chain=%q depth=%q", gotChain, gotDepth)
+	}
+}

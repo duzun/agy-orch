@@ -355,3 +355,40 @@ func TestInspectCertAndMergeNodeCertSANs(t *testing.T) {
 		t.Fatalf("expected 0600 backup file, got err=%v mode=%v", err, st)
 	}
 }
+
+func TestCoordinatorConversationsConfigParsing(t *testing.T) {
+	tmp := t.TempDir()
+	yamlOK := `node_id: node-a
+coordinator_conversations:
+  - " conv-coord-1 "
+  - conv-coord-1
+  - conv-coord-2
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlOK), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load valid coordinator_conversations: %v", err)
+	}
+	got := bundle.Node.CoordinatorConversations
+	if len(got) != 2 || got[0] != "conv-coord-1" || got[1] != "conv-coord-2" {
+		t.Fatalf("unexpected coordinator_conversations: %v", got)
+	}
+	if !bundle.Node.IsCoordinatorConversation("conv-coord-1") || !bundle.Node.IsCoordinatorConversation(" conv-coord-2 ") {
+		t.Fatalf("expected IsCoordinatorConversation=true for allowlisted IDs")
+	}
+	if bundle.Node.IsCoordinatorConversation("conv-regular-worker") || bundle.Node.IsCoordinatorConversation("") {
+		t.Fatalf("expected IsCoordinatorConversation=false for non-allowlisted/empty IDs")
+	}
+
+	for _, bad := range []string{"../escape", "bad/id", "a,b"} {
+		yamlBad := "node_id: node-a\ncoordinator_conversations:\n  - \"" + bad + "\"\n"
+		if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlBad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(tmp); err == nil {
+			t.Fatalf("expected Load to reject invalid coordinator_conversations entry %q", bad)
+		}
+	}
+}

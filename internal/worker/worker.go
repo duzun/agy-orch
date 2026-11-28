@@ -31,6 +31,7 @@ type runningProc struct {
 	pgid        int
 	convID      string
 	isACP       bool
+	acpPool     *acpPool
 	attemptDone chan struct{}
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -47,6 +48,9 @@ type Manager struct {
 	killGrace       time.Duration
 	earlyRetryGrace time.Duration
 	acpPool         *acpPool
+	coordMu         sync.Mutex
+	coordPools      map[string]*acpPool
+	acpConvDir      string
 
 	mu     sync.Mutex
 	active map[string]*runningProc
@@ -61,6 +65,7 @@ func New(cfg config.NodeConfig, store *state.Store, pol *policy.Engine, reg *reg
 		killGrace:       2 * time.Second,
 		earlyRetryGrace: 8 * time.Second,
 		acpPool:         newACPPool(cfg.AgyBin, cfg.AgySummariesDB, 2*time.Second, time.Duration(cfg.ACPIdleTTLSec)*time.Second, cfg.ACPMaxWarmSessions),
+		coordPools:      make(map[string]*acpPool),
 		active:          make(map[string]*runningProc),
 	}
 }
@@ -70,6 +75,11 @@ func (m *Manager) SetKillGrace(d time.Duration) {
 	if m.acpPool != nil {
 		m.acpPool.SetKillGrace(d)
 	}
+	m.coordMu.Lock()
+	for _, p := range m.coordPools {
+		p.SetKillGrace(d)
+	}
+	m.coordMu.Unlock()
 }
 
 func (m *Manager) SetRemoteControl(rc *remotecontrol.Watchdog) {
@@ -84,26 +94,81 @@ func (m *Manager) SetACPIdleTTL(d time.Duration) {
 	if m.acpPool != nil {
 		m.acpPool.SetIdleTTL(d)
 	}
+	m.coordMu.Lock()
+	for _, p := range m.coordPools {
+		p.SetIdleTTL(d)
+	}
+	m.coordMu.Unlock()
 }
 
 func (m *Manager) SetACPConversationsDir(dir string) {
 	if m.acpPool != nil {
 		m.acpPool.SetConversationsDir(dir)
 	}
+	m.coordMu.Lock()
+	m.acpConvDir = dir
+	for _, p := range m.coordPools {
+		p.SetConversationsDir(dir)
+	}
+	m.coordMu.Unlock()
 }
 
 func (m *Manager) ACPWarmCount() int {
-	if m.acpPool == nil {
-		return 0
+	total := 0
+	if m.acpPool != nil {
+		total += m.acpPool.WarmCount()
 	}
-	return m.acpPool.WarmCount()
+	m.coordMu.Lock()
+	for _, p := range m.coordPools {
+		total += p.WarmCount()
+	}
+	m.coordMu.Unlock()
+	return total
 }
 
 func (m *Manager) Close() error {
-	if m.acpPool == nil {
-		return nil
+	var firstErr error
+	if m.acpPool != nil {
+		firstErr = m.acpPool.Close()
 	}
-	return m.acpPool.Close()
+	m.coordMu.Lock()
+	pools := make([]*acpPool, 0, len(m.coordPools))
+	for k, p := range m.coordPools {
+		pools = append(pools, p)
+		delete(m.coordPools, k)
+	}
+	m.coordMu.Unlock()
+	for _, p := range pools {
+		if err := p.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (m *Manager) getOrCreateCoordinatorACPPool(convID string, nextChain []string, nextDepth int) *acpPool {
+	key := fmt.Sprintf("%s|%s|%d", convID, strings.Join(nextChain, ","), nextDepth)
+	m.coordMu.Lock()
+	defer m.coordMu.Unlock()
+	if p, ok := m.coordPools[key]; ok {
+		return p
+	}
+	p := newACPPoolWithOptions(
+		m.cfg.AgyBin,
+		m.cfg.AgySummariesDB,
+		m.killGrace,
+		time.Duration(m.cfg.ACPIdleTTLSec)*time.Second,
+		2,
+		acpClientOptions{
+			env:                          CoordinatorWorkerEnv(nextChain, nextDepth),
+			includeDefaultCustomizations: true,
+		},
+	)
+	if m.acpConvDir != "" {
+		p.SetConversationsDir(m.acpConvDir)
+	}
+	m.coordPools[key] = p
+	return p
 }
 
 func (m *Manager) ActiveCount() int {
@@ -218,6 +283,79 @@ func SanitizedWorkerEnv() []string {
 	}
 	out = append(out, config.EnvWorkerIsolated+"=1")
 	return out
+}
+
+// CoordinatorWorkerEnv returns a scrubbed environment for opt-in allowlisted coordinator
+// conversations: inherited daemon ORCH_* variables (such as ORCH_LOCAL_TOKEN) are still
+// stripped, ORCH_WORKER_ISOLATED is intentionally omitted so the coordinator can invoke
+// orchd mcp via mcp_config.json, and chain-tracking vars are appended for loop/depth guards.
+func CoordinatorWorkerEnv(chainConvs []string, chainDepth int) []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+2)
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "ORCH_") {
+			continue
+		}
+		out = append(out, entry)
+	}
+	clean := make([]string, 0, len(chainConvs))
+	for _, c := range chainConvs {
+		if s := strings.TrimSpace(c); s != "" {
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) > 0 {
+		out = append(out, config.EnvChainConversations+"="+strings.Join(clean, ","))
+	}
+	if chainDepth > 0 {
+		out = append(out, config.EnvChainDepth+"="+strconv.Itoa(chainDepth))
+	}
+	return out
+}
+
+func extractChainFromContext(ctxMap map[string]any) ([]string, int) {
+	var chain []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		chain = append(chain, s)
+	}
+	for _, key := range []string{"_chain_conversations", "conversation_chain"} {
+		if raw, ok := ctxMap[key]; ok {
+			switch v := raw.(type) {
+			case []any:
+				for _, item := range v {
+					if s, ok := item.(string); ok {
+						add(s)
+					}
+				}
+			case []string:
+				for _, s := range v {
+					add(s)
+				}
+			case string:
+				for _, s := range config.ParseChainConversations(v) {
+					add(s)
+				}
+			}
+		}
+	}
+	if callerConv := strFromMap(ctxMap, "caller_conversation_id"); callerConv != "" {
+		add(callerConv)
+	}
+	depth := intFromMap(ctxMap, "_chain_depth", 0)
+	if d2 := intFromMap(ctxMap, "chain_depth", 0); d2 > depth {
+		depth = d2
+	}
+	if len(chain) > depth {
+		depth = len(chain)
+	}
+	return chain, depth
 }
 
 func taskAuthInfo(t *state.Task) policy.TaskAuthInfo {
@@ -716,6 +854,14 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 	}
 
 	convArg := strFromMap(ctxMap, "conversation_id", "conversation")
+	chainConvs, chainDepth := extractChainFromContext(ctxMap)
+	if (len(chainConvs) > 0 || chainDepth > 0) && m.policy != nil {
+		if err := m.policy.ValidateConversationChain(chainConvs, chainDepth, convArg, task.MaxHops); err != nil {
+			_ = m.store.SetTaskResult(task.TaskID, "failed", nil, err.Error())
+			return err
+		}
+	}
+
 	sessionOwnerPrincipal := caller.CanonicalID()
 	if convArg != "" {
 		if err := policy.ValidateConversationIDFormat(convArg); err != nil {
@@ -741,6 +887,18 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 				sessionOwnerPrincipal = "local"
 			}
 		}
+	}
+
+	isCoordinator := convArg != "" && m.cfg.IsCoordinatorConversation(convArg)
+	var nextChain []string
+	var nextDepth int
+	if isCoordinator {
+		nextChain = append(append([]string(nil), chainConvs...), convArg)
+		nextDepth = chainDepth
+		if len(chainConvs) > nextDepth {
+			nextDepth = len(chainConvs)
+		}
+		nextDepth++
 	}
 
 	prompt := strFromMap(ctxMap, "prompt")
@@ -840,7 +998,14 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 	startTime := time.Now()
 
 	if backend == "acp" {
-		go m.runACPAttempts(task, capDef, rp, runCtx, cancel, eventsFile, stderrFile, runDir, workspace, prompt, mode, proj, convArg, ownerPrincipal, attempts, timeoutSec, startTime)
+		pool := m.acpPool
+		if isCoordinator {
+			pool = m.getOrCreateCoordinatorACPPool(convArg, nextChain, nextDepth)
+		}
+		rp.mu.Lock()
+		rp.acpPool = pool
+		rp.mu.Unlock()
+		go m.runACPAttempts(task, capDef, rp, pool, isCoordinator, runCtx, cancel, eventsFile, stderrFile, runDir, workspace, prompt, mode, proj, convArg, ownerPrincipal, attempts, timeoutSec, startTime)
 		return nil
 	}
 
@@ -914,7 +1079,11 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 
 			cmd := exec.Command(m.cfg.AgyBin, args...)
 			cmd.Dir = workspace
-			cmd.Env = SanitizedWorkerEnv()
+			if isCoordinator {
+				cmd.Env = CoordinatorWorkerEnv(nextChain, nextDepth)
+			} else {
+				cmd.Env = SanitizedWorkerEnv()
+			}
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 			var stderrBuf bytes.Buffer
@@ -1242,11 +1411,15 @@ func (m *Manager) terminateProcGroup(rp *runningProc) {
 	rp.mu.Lock()
 	isACP := rp.isACP
 	convID := rp.convID
+	pool := rp.acpPool
 	pgid := rp.pgid
 	rp.mu.Unlock()
 	if isACP {
-		if m.acpPool != nil {
-			_ = m.acpPool.CancelSession(convID)
+		if pool == nil {
+			pool = m.acpPool
+		}
+		if pool != nil {
+			_ = pool.CancelSession(convID)
 		}
 		select {
 		case <-rp.done:
@@ -1325,8 +1498,8 @@ func (m *Manager) StopAll() (int, error) {
 			}
 		}
 	}
-	if m.acpPool != nil {
-		_ = m.acpPool.Close()
+	if err := m.Close(); err != nil {
+		return cancelled, err
 	}
 	return cancelled, nil
 }

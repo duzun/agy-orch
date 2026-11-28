@@ -112,13 +112,32 @@ type acpClient struct {
 	initResult json.RawMessage
 }
 
+type acpClientOptions struct {
+	env                          []string
+	includeDefaultCustomizations bool
+}
+
 func startACPClient(ctx context.Context, agyBin string, killGrace time.Duration) (*acpClient, error) {
+	return startACPClientWithOptions(ctx, agyBin, killGrace, acpClientOptions{
+		env:                          SanitizedWorkerEnv(),
+		includeDefaultCustomizations: false,
+	})
+}
+
+func startACPClientWithOptions(ctx context.Context, agyBin string, killGrace time.Duration, opts acpClientOptions) (*acpClient, error) {
 	if killGrace <= 0 {
 		killGrace = 2 * time.Second
 	}
-	args := []string{"acp", "--stdio", "--process-per-session", "--sandbox", "--include-default-customizations=false"}
+	args := []string{"acp", "--stdio", "--process-per-session", "--sandbox"}
+	if !opts.includeDefaultCustomizations {
+		args = append(args, "--include-default-customizations=false")
+	}
 	cmd := exec.Command(agyBin, args...)
-	cmd.Env = SanitizedWorkerEnv()
+	if len(opts.env) > 0 {
+		cmd.Env = append([]string(nil), opts.env...)
+	} else {
+		cmd.Env = SanitizedWorkerEnv()
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdin, err := cmd.StdinPipe()

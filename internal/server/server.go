@@ -464,18 +464,56 @@ func (s *Server) handleSessionProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 type submitTaskRequest struct {
-	IdempotencyKey string          `json:"idempotency_key,omitempty"`
-	TraceID        string          `json:"trace_id,omitempty"`
-	HopChain       []string        `json:"hop_chain,omitempty"`
-	MaxHops        int             `json:"max_hops,omitempty"`
-	SenderNode     string          `json:"sender_node,omitempty"`
-	RecipientNode  string          `json:"recipient_node,omitempty"`
-	Capability     string          `json:"capability"`
-	Description    string          `json:"description,omitempty"`
-	Context        json.RawMessage `json:"context,omitempty"`
-	Constraints    json.RawMessage `json:"constraints,omitempty"`
-	Priority       int             `json:"priority,omitempty"`
-	ReplyTo        json.RawMessage `json:"reply_to,omitempty"`
+	IdempotencyKey       string          `json:"idempotency_key,omitempty"`
+	TraceID              string          `json:"trace_id,omitempty"`
+	HopChain             []string        `json:"hop_chain,omitempty"`
+	MaxHops              int             `json:"max_hops,omitempty"`
+	SenderNode           string          `json:"sender_node,omitempty"`
+	RecipientNode        string          `json:"recipient_node,omitempty"`
+	CallerConversationID string          `json:"caller_conversation_id,omitempty"`
+	ConversationChain    []string        `json:"conversation_chain,omitempty"`
+	ChainDepth           int             `json:"chain_depth,omitempty"`
+	Capability           string          `json:"capability"`
+	Description          string          `json:"description,omitempty"`
+	Context              json.RawMessage `json:"context,omitempty"`
+	Constraints          json.RawMessage `json:"constraints,omitempty"`
+	Priority             int             `json:"priority,omitempty"`
+	ReplyTo              json.RawMessage `json:"reply_to,omitempty"`
+}
+
+// mergeConversationChain merges authoritative header chain metadata (injected by orchd mcp from
+// coordinator worker env) with explicit request fields without allowing a caller to strip ancestors
+// or lower chain depth.
+func mergeConversationChain(r *http.Request, req submitTaskRequest) ([]string, int) {
+	hdrChain := config.ParseChainConversations(r.Header.Get("X-Orch-Chain-Conversations"))
+	hdrDepth := config.ParseChainDepth(r.Header.Get("X-Orch-Chain-Depth"))
+
+	seen := make(map[string]bool, len(hdrChain)+len(req.ConversationChain)+1)
+	merged := make([]string, 0, len(hdrChain)+len(req.ConversationChain)+1)
+	add := func(raw string) {
+		cid := strings.TrimSpace(raw)
+		if cid == "" || seen[cid] {
+			return
+		}
+		seen[cid] = true
+		merged = append(merged, cid)
+	}
+	for _, c := range hdrChain {
+		add(c)
+	}
+	for _, c := range req.ConversationChain {
+		add(c)
+	}
+	add(req.CallerConversationID)
+
+	depth := hdrDepth
+	if req.ChainDepth > depth {
+		depth = req.ChainDepth
+	}
+	if len(merged) > depth {
+		depth = len(merged)
+	}
+	return merged, depth
 }
 
 func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
@@ -520,7 +558,7 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 		originNode = origin
 	}
 
-	// 1. Loop & max_hops hard-bound prevention
+	// 1. Loop & max_hops hard-bound prevention (both node hop_chain and coordinator conversation chain)
 	if err := s.policy.ValidateHops(req.HopChain, req.MaxHops); err != nil {
 		_ = s.store.AppendAudit(actor, "task.rejected_loop", req.Capability, map[string]any{
 			"hop_chain": req.HopChain,
@@ -529,6 +567,32 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 		})
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
 		return
+	}
+
+	chainConvs, chainDepth := mergeConversationChain(r, req)
+	req.ConversationChain = chainConvs
+	req.ChainDepth = chainDepth
+
+	// Pre-extract target conversation_id from context (if present) for early loop/depth rejection
+	var preTargetConvID string
+	if trimmedCtx := bytes.TrimSpace(req.Context); len(trimmedCtx) > 0 && string(trimmedCtx) != "null" {
+		var tmpCtx map[string]any
+		if json.Unmarshal(trimmedCtx, &tmpCtx) == nil && tmpCtx != nil {
+			preTargetConvID = strFromMapAny(tmpCtx, "conversation_id", "conversation")
+		}
+	}
+	if len(chainConvs) > 0 || chainDepth > 0 {
+		if err := s.policy.ValidateConversationChain(chainConvs, chainDepth, preTargetConvID, req.MaxHops); err != nil {
+			_ = s.store.AppendAudit(actor, "task.rejected_chain_loop", req.Capability, map[string]any{
+				"conversation_chain": chainConvs,
+				"chain_depth":        chainDepth,
+				"target_conv_id":     preTargetConvID,
+				"max_hops":           req.MaxHops,
+				"error":              err.Error(),
+			})
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error()})
+			return
+		}
 	}
 
 	// 2. Outbound peer delegation / relay when recipient_node != self
@@ -710,6 +774,18 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 	initialStatus := "queued"
 	if requiresApproval {
 		initialStatus = "awaiting_approval"
+	}
+
+	if len(chainConvs) > 0 || chainDepth > 0 {
+		if len(chainConvs) > 0 {
+			ctxMap["_chain_conversations"] = chainConvs
+		}
+		if chainDepth > 0 {
+			ctxMap["_chain_depth"] = chainDepth
+		}
+		if updatedCtx, err := json.Marshal(ctxMap); err == nil {
+			req.Context = updatedCtx
+		}
 	}
 
 	task := &state.Task{

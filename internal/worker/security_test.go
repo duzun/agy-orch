@@ -352,3 +352,286 @@ for line in sys.stdin:
 		t.Errorf("unexpected false positive orchestrator marker %q on benign torch command", marker)
 	}
 }
+
+func TestCoordinatorConversationsNonIsolatedPathAndRecursionGuards(t *testing.T) {
+	tmp := t.TempDir()
+	allowed := filepath.Join(tmp, "allowed")
+	if err := os.MkdirAll(allowed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const coordConvID = "conv-coord-allowlisted"
+	const workerConvID = "conv-regular-worker"
+
+	// 1. Print backend: allowlisted coordinator omits ORCH_WORKER_ISOLATED=1, scrubs ORCH_LOCAL_TOKEN,
+	//    and exports ORCH_CHAIN_CONVERSATIONS + ORCH_CHAIN_DEPTH; regular worker STILL has ORCH_WORKER_ISOLATED=1.
+	printEnvCoord := filepath.Join(tmp, "print-coord.env")
+	printEnvWorker := filepath.Join(tmp, "print-worker.env")
+	fakePrint := filepath.Join(tmp, "fake-print-coord.sh")
+	printScript := `#!/bin/sh
+OUT="` + printEnvWorker + `"
+for arg in "$@"; do
+  if [ "$arg" = "` + coordConvID + `" ]; then
+    OUT="` + printEnvCoord + `"
+  fi
+done
+env > "$OUT"
+echo '{"type":"result","status":"SUCCESS","conversation_id":"` + coordConvID + `","text":"ok"}'
+`
+	if err := os.WriteFile(fakePrint, []byte(printScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ORCH_LOCAL_TOKEN", "daemon-secret-must-not-leak")
+	t.Setenv("ORCH_CONFIG_DIR", "/tmp/daemon-cfg-must-not-leak")
+
+	cfg := config.DefaultNodeConfig()
+	cfg.NodeID = "node-a"
+	cfg.MaxHops = 2
+	cfg.StateDB = filepath.Join(tmp, "state.db")
+	cfg.RuntimeDir = filepath.Join(tmp, "runtime")
+	cfg.AgyBin = fakePrint
+	cfg.WorkerBackend = "print"
+	cfg.AllowedPaths = []string{allowed}
+	cfg.DeniedPaths = []string{"/etc"}
+	cfg.CoordinatorConversations = []string{coordConvID}
+
+	st, err := state.Open(cfg.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	pol := policy.New(cfg.NodeID, cfg.MaxHops, cfg.AllowedPaths, cfg.DeniedPaths, nil)
+	caps := config.DefaultCapabilitiesConfig().Capabilities
+	for i := range caps {
+		if caps[i].Handler == "agy" {
+			caps[i].ProbeBin = fakePrint
+		}
+	}
+	reg := registry.New(caps, 30*time.Second)
+	mgr := New(cfg, st, pol, reg)
+	defer func() { _ = mgr.Close() }()
+	csAnalyze, _ := reg.Get("project.analyze")
+
+	// Allowlisted coordinator print task
+	tCoordPrint := &state.Task{
+		TaskID:        "tsk_coord_print",
+		TraceID:       "trc_coord_print",
+		OriginNode:    "node-a",
+		SenderNode:    "node-a",
+		RecipientNode: "node-a",
+		MaxHops:       2,
+		Capability:    "project.analyze",
+		Description:   "coord print",
+		Context:       json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"` + coordConvID + `","prompt":"delegate"}`),
+		Status:        "queued",
+	}
+	_ = st.CreateTask(tCoordPrint)
+	if err := mgr.Dispatch(tCoordPrint, csAnalyze); err != nil {
+		t.Fatalf("coord print dispatch: %v", err)
+	}
+	if got := waitForTaskTerminal(t, st, tCoordPrint.TaskID, 5*time.Second); got.Status != "completed" {
+		t.Fatalf("coord print status=%s err=%q", got.Status, got.ErrorText)
+	}
+	coordEnvRaw, err := os.ReadFile(printEnvCoord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordEnv := string(coordEnvRaw)
+	if strings.Contains(coordEnv, "ORCH_WORKER_ISOLATED=") {
+		t.Fatalf("allowlisted coordinator print env must NOT contain ORCH_WORKER_ISOLATED:\n%s", coordEnv)
+	}
+	if strings.Contains(coordEnv, "ORCH_LOCAL_TOKEN=") || strings.Contains(coordEnv, "ORCH_CONFIG_DIR=") {
+		t.Fatalf("coordinator env leaked daemon ORCH_* internals:\n%s", coordEnv)
+	}
+	if !strings.Contains(coordEnv, "ORCH_CHAIN_CONVERSATIONS="+coordConvID) || !strings.Contains(coordEnv, "ORCH_CHAIN_DEPTH=1") {
+		t.Fatalf("coordinator env missing chain tracking vars:\n%s", coordEnv)
+	}
+
+	// Non-allowlisted worker print task STILL isolated
+	tWorkerPrint := &state.Task{
+		TaskID:        "tsk_worker_print",
+		TraceID:       "trc_worker_print",
+		OriginNode:    "node-a",
+		SenderNode:    "node-a",
+		RecipientNode: "node-a",
+		MaxHops:       2,
+		Capability:    "project.analyze",
+		Description:   "regular worker print",
+		Context:       json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"` + workerConvID + `","prompt":"work"}`),
+		Status:        "queued",
+	}
+	_ = st.CreateTask(tWorkerPrint)
+	if err := mgr.Dispatch(tWorkerPrint, csAnalyze); err != nil {
+		t.Fatalf("regular worker print dispatch: %v", err)
+	}
+	if got := waitForTaskTerminal(t, st, tWorkerPrint.TaskID, 5*time.Second); got.Status != "completed" {
+		t.Fatalf("regular worker print status=%s err=%q", got.Status, got.ErrorText)
+	}
+	workerEnvRaw, err := os.ReadFile(printEnvWorker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(workerEnvRaw), "ORCH_WORKER_ISOLATED=1") {
+		t.Fatalf("non-allowlisted worker print env MUST contain ORCH_WORKER_ISOLATED=1:\n%s", string(workerEnvRaw))
+	}
+
+	// 2. Worker-level recursion guards: self-target and max_hops rejected before spawn
+	tSelfLoop := &state.Task{
+		TaskID:        "tsk_coord_self_loop",
+		TraceID:       "trc_coord_self_loop",
+		OriginNode:    "node-a",
+		SenderNode:    "node-a",
+		RecipientNode: "node-a",
+		MaxHops:       2,
+		Capability:    "project.analyze",
+		Description:   "self loop",
+		Context:       json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"` + coordConvID + `","_chain_conversations":["` + coordConvID + `"],"_chain_depth":1,"prompt":"loop"}`),
+		Status:        "queued",
+	}
+	_ = st.CreateTask(tSelfLoop)
+	if err := mgr.Dispatch(tSelfLoop, csAnalyze); !errors.Is(err, policy.ErrConversationLoopDetected) {
+		t.Fatalf("expected ErrConversationLoopDetected on self-target dispatch, got %v", err)
+	}
+
+	tTooDeep := &state.Task{
+		TaskID:        "tsk_coord_too_deep",
+		TraceID:       "trc_coord_too_deep",
+		OriginNode:    "node-a",
+		SenderNode:    "node-a",
+		RecipientNode: "node-a",
+		MaxHops:       2,
+		Capability:    "project.analyze",
+		Description:   "too deep",
+		Context:       json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"conv-leaf","_chain_conversations":["conv-a","conv-b"],"_chain_depth":2,"prompt":"deep"}`),
+		Status:        "queued",
+	}
+	_ = st.CreateTask(tTooDeep)
+	if err := mgr.Dispatch(tTooDeep, csAnalyze); !errors.Is(err, policy.ErrMaxHopsExceeded) {
+		t.Fatalf("expected ErrMaxHopsExceeded on deep dispatch, got %v", err)
+	}
+
+	// 3. ACP backend: allowlisted coordinator uses separate non-isolated pool (no ORCH_WORKER_ISOLATED=1,
+	//    no --include-default-customizations=false), while non-allowlisted worker stays isolated.
+	acpCoordDump := filepath.Join(tmp, "acp-coord.env")
+	acpWorkerDump := filepath.Join(tmp, "acp-worker.env")
+	fakeACP := filepath.Join(tmp, "fake-acp-coord.py")
+	pySrc := `#!/usr/bin/env python3
+import json, os, sys
+is_isolated = os.environ.get("ORCH_WORKER_ISOLATED") == "1"
+dump_path = ` + strconvQuote(acpWorkerDump) + ` if is_isolated else ` + strconvQuote(acpCoordDump) + `
+with open(dump_path, "w", encoding="utf-8") as f:
+    f.write("ARGS=" + " ".join(sys.argv[1:]) + "\n")
+    for k, v in sorted(os.environ.items()):
+        f.write(f"{k}={v}\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":1}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"sessionId":"conv_new_worker"}}) + "\n")
+    elif m in ("session/resume", "session/load", "session/set_mode", "session/close"):
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{}}) + "\n")
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"stopReason":"end_turn"}}) + "\n")
+    sys.stdout.flush()
+`
+	if err := os.WriteFile(fakeACP, []byte(pySrc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	acpCfg := cfg
+	acpCfg.AgyBin = fakeACP
+	acpCfg.WorkerBackend = "acp"
+	acpMgr := New(acpCfg, st, pol, reg)
+	defer func() { _ = acpMgr.Close() }()
+
+	tCoordACP := &state.Task{
+		TaskID:        "tsk_coord_acp",
+		TraceID:       "trc_coord_acp",
+		OriginNode:    "node-a",
+		SenderNode:    "node-a",
+		RecipientNode: "node-a",
+		MaxHops:       2,
+		Capability:    "project.analyze",
+		Description:   "coord acp",
+		Context:       json.RawMessage(`{"workspace":"` + allowed + `","conversation_id":"` + coordConvID + `","prompt":"hi","backend":"acp"}`),
+		Status:        "queued",
+	}
+	_ = st.CreateTask(tCoordACP)
+	if err := acpMgr.Dispatch(tCoordACP, csAnalyze); err != nil {
+		t.Fatalf("coord acp dispatch: %v", err)
+	}
+	if got := waitForTaskTerminal(t, st, tCoordACP.TaskID, 5*time.Second); got.Status != "completed" {
+		t.Fatalf("coord acp status=%s err=%q", got.Status, got.ErrorText)
+	}
+
+	tWorkerACP := &state.Task{
+		TaskID:        "tsk_worker_acp",
+		TraceID:       "trc_worker_acp",
+		OriginNode:    "node-a",
+		SenderNode:    "node-a",
+		RecipientNode: "node-a",
+		MaxHops:       2,
+		Capability:    "project.analyze",
+		Description:   "worker acp",
+		Context:       json.RawMessage(`{"workspace":"` + allowed + `","prompt":"hi","backend":"acp"}`),
+		Status:        "queued",
+	}
+	_ = st.CreateTask(tWorkerACP)
+	if err := acpMgr.Dispatch(tWorkerACP, csAnalyze); err != nil {
+		t.Fatalf("worker acp dispatch: %v", err)
+	}
+	if got := waitForTaskTerminal(t, st, tWorkerACP.TaskID, 5*time.Second); got.Status != "completed" {
+		t.Fatalf("worker acp status=%s err=%q", got.Status, got.ErrorText)
+	}
+
+	acpCoordEnvBytes, err := os.ReadFile(acpCoordDump)
+	if err != nil {
+		t.Fatalf("read acp coord dump: %v", err)
+	}
+	acpCoordEnv := string(acpCoordEnvBytes)
+	if strings.Contains(acpCoordEnv, "ORCH_WORKER_ISOLATED=") || strings.Contains(acpCoordEnv, "--include-default-customizations=false") {
+		t.Fatalf("coordinator ACP should not be isolated or disable customizations:\n%s", acpCoordEnv)
+	}
+	if !strings.Contains(acpCoordEnv, "ORCH_CHAIN_CONVERSATIONS="+coordConvID) {
+		t.Fatalf("coordinator ACP missing chain env:\n%s", acpCoordEnv)
+	}
+	acpWorkerEnvBytes, err := os.ReadFile(acpWorkerDump)
+	if err != nil {
+		t.Fatalf("read acp worker dump: %v", err)
+	}
+	acpWorkerEnv := string(acpWorkerEnvBytes)
+	if !strings.Contains(acpWorkerEnv, "ORCH_WORKER_ISOLATED=1") || !strings.Contains(acpWorkerEnv, "--include-default-customizations=false") {
+		t.Fatalf("regular worker ACP must stay isolated:\n%s", acpWorkerEnv)
+	}
+
+	// 4. Coordinator ACP permission callback permits safe delegation tools (orch_task_submit)
+	//    while still blocking admin/secret tools (orch_stop_all, orch_task_approve, local.token).
+	planCap := registry.CapabilityStatus{
+		CapabilityDef: config.CapabilityDef{Name: "project.analyze", Handler: "agy", Mode: "plan", ReadOnly: true},
+	}
+	_, decSubmit := evaluateACPPermissionForSession(planCap, "plan", pol, policy.LocalPrincipal("node-a"), acpPermissionRequest{
+		SessionID: coordConvID,
+		ToolCall:  acpPermissionToolCall{Title: "Call node-a-orch:orch_task_submit", Kind: "execute", RawInput: json.RawMessage(`{"capability":"project.analyze"}`)},
+		Options:   []acpPermissionOption{{OptionID: "allow_once", Kind: "allow_once"}, {OptionID: "reject_once", Kind: "reject_once"}},
+	}, true)
+	if !decSubmit.Allowed {
+		t.Fatalf("expected coordinator ACP session to allow orch_task_submit, got denied: %+v", decSubmit)
+	}
+	for _, tc := range []struct{ title, input string }{
+		{"Call node-a-orch:orch_task_approve", `{"task_id":"tsk_1","decision":"approved"}`},
+		{"Emergency orch_stop_all", `{}`},
+		{"Read local.token", `{"path":"/home/user/.config/orch/secrets/local.token"}`},
+	} {
+		_, dec := evaluateACPPermissionForSession(planCap, "plan", pol, policy.LocalPrincipal("node-a"), acpPermissionRequest{
+			SessionID: coordConvID,
+			ToolCall:  acpPermissionToolCall{Title: tc.title, Kind: "execute", RawInput: json.RawMessage(tc.input)},
+			Options:   []acpPermissionOption{{OptionID: "allow_once", Kind: "allow_once"}, {OptionID: "reject_once", Kind: "reject_once"}},
+		}, true)
+		if dec.Allowed {
+			t.Fatalf("expected coordinator ACP session to STILL reject %q, got allowed: %+v", tc.title, dec)
+		}
+	}
+}

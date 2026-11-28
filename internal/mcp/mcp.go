@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -346,7 +347,14 @@ func (b *Bridge) dispatchTool(name string, args map[string]any) (int, []byte, er
 		}
 		return b.doHTTP("GET", "/v1/peers/"+url.PathEscape(nodeID)+"/capabilities", nil)
 	case "orch_task_submit":
-		return b.doHTTP("POST", "/v1/tasks", args)
+		headers := map[string]string{}
+		if chain := strings.TrimSpace(os.Getenv(config.EnvChainConversations)); chain != "" {
+			headers["X-Orch-Chain-Conversations"] = chain
+		}
+		if depth := strings.TrimSpace(os.Getenv(config.EnvChainDepth)); depth != "" {
+			headers["X-Orch-Chain-Depth"] = depth
+		}
+		return b.doHTTPWithHeaders("POST", "/v1/tasks", args, headers)
 	case "orch_task_status":
 		id := strArg(args, "task_id")
 		if id == "" {
@@ -412,6 +420,10 @@ func (b *Bridge) dispatchTool(name string, args map[string]any) (int, []byte, er
 }
 
 func (b *Bridge) doHTTP(method, path string, payload any) (int, []byte, error) {
+	return b.doHTTPWithHeaders(method, path, payload, nil)
+}
+
+func (b *Bridge) doHTTPWithHeaders(method, path string, payload any, extraHeaders map[string]string) (int, []byte, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		raw, err := json.Marshal(payload)
@@ -427,6 +439,11 @@ func (b *Bridge) doHTTP(method, path string, payload any) (int, []byte, error) {
 	req.Header.Set("Authorization", "Bearer "+b.Token)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := b.Client.Do(req)
 	if err != nil {

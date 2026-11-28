@@ -769,6 +769,116 @@ echo "{\"type\":\"result\",\"status\":\"SUCCESS\",\"conversation_id\":\"$CONV\",
 	}
 }
 
+func TestCoordinatorChainingLoopAndMaxHopsGuards(t *testing.T) {
+	h := setupP0Harness(t, "", func(b *config.Bundle) {
+		b.Node.MaxHops = 2
+		b.Node.CoordinatorConversations = []string{"conv-coord-1", "conv-coord-2"}
+	})
+
+	doWithHeaders := func(headers map[string]string, body map[string]any) (int, []byte) {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest("POST", h.localTS.URL+"/v1/tasks", bytes.NewReader(b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+h.bundle.LocalToken)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	// 1. Self-targeting via header X-Orch-Chain-Conversations -> 422
+	code, raw := doWithHeaders(
+		map[string]string{"X-Orch-Chain-Conversations": "conv-coord-1", "X-Orch-Chain-Depth": "1"},
+		map[string]any{
+			"capability":  "project.analyze",
+			"description": "self-loop",
+			"context":     map[string]any{"workspace": h.allowed, "conversation_id": "conv-coord-1", "prompt": "loop"},
+		},
+	)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on self-target via chain header, got %d body=%s", code, string(raw))
+	}
+
+	// 2. Self-targeting via explicit caller_conversation_id -> 422
+	code, raw = doWithHeaders(
+		nil,
+		map[string]any{
+			"caller_conversation_id": "conv-coord-1",
+			"capability":             "project.analyze",
+			"description":            "self-loop-field",
+			"context":                map[string]any{"workspace": h.allowed, "conversation_id": "conv-coord-1", "prompt": "loop"},
+		},
+	)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on self-target via caller_conversation_id, got %d body=%s", code, string(raw))
+	}
+
+	// 3. Cycle (conv-coord-1 -> conv-coord-2 -> conv-coord-1) -> 422
+	code, raw = doWithHeaders(
+		map[string]string{"X-Orch-Chain-Conversations": "conv-coord-1,conv-coord-2", "X-Orch-Chain-Depth": "2"},
+		map[string]any{
+			"capability":  "project.analyze",
+			"description": "cycle",
+			"context":     map[string]any{"workspace": h.allowed, "conversation_id": "conv-coord-1", "prompt": "cycle"},
+		},
+	)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on conversation chain cycle, got %d body=%s", code, string(raw))
+	}
+
+	// 4. Max hops exceeded (depth 2 >= max_hops 2) even for a brand-new child conversation -> 422
+	code, raw = doWithHeaders(
+		map[string]string{"X-Orch-Chain-Conversations": "conv-coord-1,conv-coord-2", "X-Orch-Chain-Depth": "2"},
+		map[string]any{
+			"capability":  "project.analyze",
+			"description": "too deep",
+			"context":     map[string]any{"workspace": h.allowed, "conversation_id": "conv-worker-new", "prompt": "deep"},
+		},
+	)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 when chain_depth >= max_hops, got %d body=%s", code, string(raw))
+	}
+
+	// 5. Valid chain hop (depth 1 < max_hops 2, distinct child target) -> 201 Created
+	code, raw = doWithHeaders(
+		map[string]string{"X-Orch-Chain-Conversations": "conv-coord-1", "X-Orch-Chain-Depth": "1"},
+		map[string]any{
+			"capability":  "project.analyze",
+			"description": "valid child",
+			"context":     map[string]any{"workspace": h.allowed, "conversation_id": "conv-worker-child", "prompt": "work"},
+		},
+	)
+	if code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid depth-1 coordinator dispatch, got %d body=%s", code, string(raw))
+	}
+	var out struct {
+		Task *state.Task `json:"task"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out.Task != nil {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			got, err := h.store.GetTask(out.Task.TaskID)
+			if err == nil && (got.Status == "completed" || got.Status == "failed") {
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+}
+
 func TestP0RelayHopAndIdempotencyIsolation(t *testing.T) {
 	h := setupP0Harness(t, "", nil)
 

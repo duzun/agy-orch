@@ -157,27 +157,44 @@ func (c PeerSecurityConfig) Normalized() (PeerSecurityConfig, error) {
 }
 
 type NodeConfig struct {
-	NodeID                string                      `yaml:"node_id" json:"node_id"`
-	Role                  string                      `yaml:"role" json:"role"`
-	Listen                string                      `yaml:"listen" json:"listen"`
-	PeerListen            string                      `yaml:"peer_listen" json:"peer_listen"`
-	PeerSecurity          PeerSecurityConfig          `yaml:"peer_security,omitempty" json:"peer_security,omitempty"`
-	StateDB               string                      `yaml:"state_db" json:"state_db"`
-	RuntimeDir            string                      `yaml:"runtime_dir" json:"runtime_dir"`
-	AgyBin                string                      `yaml:"agy_bin" json:"agy_bin"`
-	AgySummariesDB        string                      `yaml:"agy_summaries_db" json:"agy_summaries_db"`
-	WorkerBackend         string                      `yaml:"worker_backend,omitempty" json:"worker_backend,omitempty"`
-	ACPIdleTTLSec         int                         `yaml:"acp_idle_ttl_sec,omitempty" json:"acp_idle_ttl_sec,omitempty"`
-	ACPMaxWarmSessions    int                         `yaml:"acp_max_warm_sessions,omitempty" json:"acp_max_warm_sessions,omitempty"`
-	DefaultModel          string                      `yaml:"default_model,omitempty" json:"default_model,omitempty"`
-	FallbackModels        []string                    `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
-	AllowPeerRelay        bool                        `yaml:"allow_peer_relay,omitempty" json:"allow_peer_relay,omitempty"`
-	MaxHops               int                         `yaml:"max_hops" json:"max_hops"`
-	DefaultTimeoutSec     int                         `yaml:"default_timeout_sec" json:"default_timeout_sec"`
-	AllowedPaths          []string                    `yaml:"allowed_paths" json:"allowed_paths"`
-	DeniedPaths           []string                    `yaml:"denied_paths" json:"denied_paths"`
-	ApprovalRequired      []string                    `yaml:"approval_required" json:"approval_required"`
-	RemoteControlWatchdog RemoteControlWatchdogConfig `yaml:"remote_control_watchdog,omitempty" json:"remote_control_watchdog,omitempty"`
+	NodeID                   string                      `yaml:"node_id" json:"node_id"`
+	Role                     string                      `yaml:"role" json:"role"`
+	Listen                   string                      `yaml:"listen" json:"listen"`
+	PeerListen               string                      `yaml:"peer_listen" json:"peer_listen"`
+	PeerSecurity             PeerSecurityConfig          `yaml:"peer_security,omitempty" json:"peer_security,omitempty"`
+	StateDB                  string                      `yaml:"state_db" json:"state_db"`
+	RuntimeDir               string                      `yaml:"runtime_dir" json:"runtime_dir"`
+	AgyBin                   string                      `yaml:"agy_bin" json:"agy_bin"`
+	AgySummariesDB           string                      `yaml:"agy_summaries_db" json:"agy_summaries_db"`
+	WorkerBackend            string                      `yaml:"worker_backend,omitempty" json:"worker_backend,omitempty"`
+	ACPIdleTTLSec            int                         `yaml:"acp_idle_ttl_sec,omitempty" json:"acp_idle_ttl_sec,omitempty"`
+	ACPMaxWarmSessions       int                         `yaml:"acp_max_warm_sessions,omitempty" json:"acp_max_warm_sessions,omitempty"`
+	DefaultModel             string                      `yaml:"default_model,omitempty" json:"default_model,omitempty"`
+	FallbackModels           []string                    `yaml:"fallback_models,omitempty" json:"fallback_models,omitempty"`
+	AllowPeerRelay           bool                        `yaml:"allow_peer_relay,omitempty" json:"allow_peer_relay,omitempty"`
+	MaxHops                  int                         `yaml:"max_hops" json:"max_hops"`
+	DefaultTimeoutSec        int                         `yaml:"default_timeout_sec" json:"default_timeout_sec"`
+	AllowedPaths             []string                    `yaml:"allowed_paths" json:"allowed_paths"`
+	DeniedPaths              []string                    `yaml:"denied_paths" json:"denied_paths"`
+	ApprovalRequired         []string                    `yaml:"approval_required" json:"approval_required"`
+	CoordinatorConversations []string                    `yaml:"coordinator_conversations,omitempty" json:"coordinator_conversations,omitempty"`
+	RemoteControlWatchdog    RemoteControlWatchdogConfig `yaml:"remote_control_watchdog,omitempty" json:"remote_control_watchdog,omitempty"`
+}
+
+// IsCoordinatorConversation reports whether convID is explicitly opt-in allowlisted
+// as a coordinator conversation permitted to invoke orchestrator MCP tools without
+// ORCH_WORKER_ISOLATED=1.
+func (c NodeConfig) IsCoordinatorConversation(convID string) bool {
+	target := strings.TrimSpace(convID)
+	if target == "" || len(c.CoordinatorConversations) == 0 {
+		return false
+	}
+	for _, raw := range c.CoordinatorConversations {
+		if strings.TrimSpace(raw) == target {
+			return true
+		}
+	}
+	return false
 }
 
 type CapabilityDef struct {
@@ -271,7 +288,36 @@ func ValidatePeerURL(raw string) (string, error) {
 	return trimmed, nil
 }
 
-const EnvWorkerIsolated = "ORCH_WORKER_ISOLATED"
+const (
+	EnvWorkerIsolated     = "ORCH_WORKER_ISOLATED"
+	EnvChainConversations = "ORCH_CHAIN_CONVERSATIONS"
+	EnvChainDepth         = "ORCH_CHAIN_DEPTH"
+)
+
+// ParseChainConversations splits a comma-separated conversation chain env/header value into
+// trimmed, non-empty conversation IDs preserving order.
+func ParseChainConversations(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ParseChainDepth parses a non-negative integer hop depth from env/header text.
+func ParseChainDepth(raw string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
 
 // IsIsolatedWorker returns true when the current process runs inside an orchd-spawned worker environment.
 func IsIsolatedWorker() bool {
@@ -543,6 +589,24 @@ func Load(configDir string) (*Bundle, error) {
 		return nil, fmt.Errorf("load node.yaml: %w", err)
 	}
 	node.PeerSecurity = peerSec
+	if len(node.CoordinatorConversations) > 0 {
+		seen := make(map[string]bool, len(node.CoordinatorConversations))
+		clean := make([]string, 0, len(node.CoordinatorConversations))
+		for _, raw := range node.CoordinatorConversations {
+			cid := strings.TrimSpace(raw)
+			if cid == "" {
+				continue
+			}
+			if strings.ContainsRune(cid, 0) || strings.Contains(cid, "..") || strings.ContainsAny(cid, "/\\,") {
+				return nil, fmt.Errorf("load node.yaml: invalid coordinator_conversations entry %q", raw)
+			}
+			if !seen[cid] {
+				seen[cid] = true
+				clean = append(clean, cid)
+			}
+		}
+		node.CoordinatorConversations = clean
+	}
 
 	caps := DefaultCapabilitiesConfig()
 	capsPath := filepath.Join(configDir, "capabilities.yaml")

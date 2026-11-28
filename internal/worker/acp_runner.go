@@ -113,23 +113,62 @@ func isOrchestratorSensitiveToolCall(title string, rawInput json.RawMessage) (st
 	return "", false
 }
 
-// evaluateACPPermission enforces capability policy on ACP session/request_permission callbacks:
-// - Orchestrator MCP tools and secret files are always denied.
-// - Read-only capabilities (mode == "plan") deny any mutating/exec tool calls.
+var coordinatorForbiddenMarkers = []string{
+	"orch_stop_all",
+	"orch_task_approve",
+	"local.token",
+	".config/orch/secrets",
+	"ca.key",
+}
+
+func isCoordinatorForbiddenToolCall(title string, rawInput json.RawMessage) (string, bool) {
+	haystack := strings.ToLower(title + " " + string(rawInput))
+	for _, marker := range coordinatorForbiddenMarkers {
+		if strings.Contains(haystack, marker) {
+			return marker, true
+		}
+	}
+	return "", false
+}
+
+// evaluateACPPermission enforces capability policy on ACP session/request_permission callbacks
+// for isolated worker sessions.
+func evaluateACPPermission(capDef registry.CapabilityStatus, mode string, pol *policy.Engine, caller policy.Principal, req acpPermissionRequest) (acpPermissionResponse, acpPermissionDecision) {
+	return evaluateACPPermissionForSession(capDef, mode, pol, caller, req, false)
+}
+
+// evaluateACPPermissionForSession enforces capability policy on ACP session/request_permission callbacks:
+// - Regular workers: orchestrator MCP tools and secret files are always denied.
+// - Allowlisted coordinator sessions: secret files and admin/approval tools (orch_stop_all,
+//   orch_task_approve) remain denied, while delegation/status orchestrator MCP tools are permitted.
+// - Read-only capabilities (mode == "plan") deny non-read-only mutating/exec tool calls.
 // - Already-approved accept-edits / auto capabilities validate any reported file paths against
 //   caller + node allowed/denied path policy and auto-approve in-workspace sandbox callbacks.
-func evaluateACPPermission(capDef registry.CapabilityStatus, mode string, pol *policy.Engine, caller policy.Principal, req acpPermissionRequest) (acpPermissionResponse, acpPermissionDecision) {
+func evaluateACPPermissionForSession(capDef registry.CapabilityStatus, mode string, pol *policy.Engine, caller policy.Principal, req acpPermissionRequest, isCoordinator bool) (acpPermissionResponse, acpPermissionDecision) {
 	kind := strings.ToLower(strings.TrimSpace(req.ToolCall.Kind))
 	title := strings.TrimSpace(req.ToolCall.Title)
 
-	if marker, sensitive := isOrchestratorSensitiveToolCall(title, req.ToolCall.RawInput); sensitive {
-		out, optID := pickPermissionOption(req.Options, false)
-		return acpPermissionResponse{Outcome: out}, acpPermissionDecision{
-			Allowed:  false,
-			OptionID: optID,
-			Reason:   fmt.Sprintf("orchestrator resource/tool %q forbidden inside worker", marker),
-			ToolKind: kind,
-			Title:    title,
+	if isCoordinator {
+		if marker, forbidden := isCoordinatorForbiddenToolCall(title, req.ToolCall.RawInput); forbidden {
+			out, optID := pickPermissionOption(req.Options, false)
+			return acpPermissionResponse{Outcome: out}, acpPermissionDecision{
+				Allowed:  false,
+				OptionID: optID,
+				Reason:   fmt.Sprintf("orchestrator admin/secret resource %q forbidden even in coordinator session", marker),
+				ToolKind: kind,
+				Title:    title,
+			}
+		}
+	} else {
+		if marker, sensitive := isOrchestratorSensitiveToolCall(title, req.ToolCall.RawInput); sensitive {
+			out, optID := pickPermissionOption(req.Options, false)
+			return acpPermissionResponse{Outcome: out}, acpPermissionDecision{
+				Allowed:  false,
+				OptionID: optID,
+				Reason:   fmt.Sprintf("orchestrator resource/tool %q forbidden inside worker", marker),
+				ToolKind: kind,
+				Title:    title,
+			}
 		}
 	}
 
@@ -148,6 +187,20 @@ func evaluateACPPermission(capDef registry.CapabilityStatus, mode string, pol *p
 					ToolKind: kind,
 					Title:    title,
 				}
+			}
+		}
+	}
+
+	// Allowlisted coordinator delegation/status MCP calls are allowed even in plan mode
+	if isCoordinator {
+		if _, isOrchTool := isOrchestratorSensitiveToolCall(title, req.ToolCall.RawInput); isOrchTool {
+			out, optID := pickPermissionOption(req.Options, true)
+			return acpPermissionResponse{Outcome: out}, acpPermissionDecision{
+				Allowed:  true,
+				OptionID: optID,
+				Reason:   "orchestrator delegation tool allowed for allowlisted coordinator",
+				ToolKind: kind,
+				Title:    title,
 			}
 		}
 	}
@@ -227,6 +280,8 @@ func (m *Manager) runACPAttempts(
 	task *state.Task,
 	capDef registry.CapabilityStatus,
 	rp *runningProc,
+	pool *acpPool,
+	isCoordinator bool,
 	runCtx context.Context,
 	cancel context.CancelFunc,
 	eventsFile *os.File,
@@ -252,6 +307,9 @@ func (m *Manager) runACPAttempts(
 		m.mu.Unlock()
 	}()
 
+	if pool == nil {
+		pool = m.acpPool
+	}
 	caller := m.callerForTask(task)
 	var lastEvent json.RawMessage
 	var convID = convArg
@@ -264,7 +322,7 @@ func (m *Manager) runACPAttempts(
 	attemptRecords := make([]map[string]any, 0, len(attempts))
 
 	// Acquire (or create/resume) the ACP session once; reuse across in-session model fallbacks.
-	client, sess, reloaded, reloadReason, acqErr := m.acpPool.Acquire(runCtx, convArg, workspace)
+	client, sess, reloaded, reloadReason, acqErr := pool.Acquire(runCtx, convArg, workspace)
 	if acqErr != nil {
 		if rp.isCancelled() {
 			finalStatus = "cancelled"
@@ -293,20 +351,21 @@ func (m *Manager) runACPAttempts(
 			client.ClearSessionHandlers(convID)
 		}
 		if evictSession {
-			m.acpPool.Evict(sess, true)
+			pool.Evict(sess, true)
 		} else {
-			m.acpPool.Release(sess)
+			pool.Release(sess)
 		}
 	}()
 
 	rp.mu.Lock()
 	rp.convID = convID
 	rp.isACP = true
+	rp.acpPool = pool
 	wasAlreadyCancelled := rp.cancelled
 	rp.mu.Unlock()
 
 	if wasAlreadyCancelled {
-		_ = m.acpPool.CancelSession(convID)
+		_ = pool.CancelSession(convID)
 		m.finalizeAgyTask(task, runDir, 0, convID, finalModel, "acp", "cancelled", "", nil, []map[string]any{
 			{"attempt": 1, "model": modelLabel(finalModel), "status": "cancelled", "reason": "cancelled by operator"},
 		}, "cancelled", "cancelled by operator", proj, workspace, ownerPrincipal)
@@ -327,6 +386,7 @@ func (m *Manager) runACPAttempts(
 	_ = m.store.AppendTaskEvent(task.TaskID, "started", map[string]any{
 		"handler":         "agy",
 		"backend":         "acp",
+		"coordinator":     isCoordinator,
 		"pid":             pid,
 		"conversation_id": convID,
 		"mode":            mode,
@@ -471,7 +531,7 @@ func (m *Manager) runACPAttempts(
 				}
 			},
 			func(req acpPermissionRequest) acpPermissionResponse {
-				resp, dec := evaluateACPPermission(capDef, mode, m.policy, caller, req)
+				resp, dec := evaluateACPPermissionForSession(capDef, mode, m.policy, caller, req, isCoordinator)
 				_ = m.store.AppendTaskEvent(task.TaskID, "acp_permission", dec)
 				if b, err := json.Marshal(map[string]any{"type": "acp_permission", "decision": dec}); err == nil {
 					evMu.Lock()

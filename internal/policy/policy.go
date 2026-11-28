@@ -18,9 +18,10 @@ var (
 	ErrCapabilityForbidden  = errors.New("capability not authorized for caller")
 	ErrRelayForbidden       = errors.New("peer relay not authorized")
 	ErrHopProvenanceInvalid = errors.New("hop_chain provenance does not match authenticated peer")
-	ErrWorkspaceRequired    = errors.New("workspace is required")
-	ErrWorkspaceNotDir      = errors.New("workspace must be an existing directory")
-	ErrConversationForbidden = errors.New("conversation_id not authorized for caller")
+	ErrWorkspaceRequired        = errors.New("workspace is required")
+	ErrWorkspaceNotDir          = errors.New("workspace must be an existing directory")
+	ErrConversationForbidden    = errors.New("conversation_id not authorized for caller")
+	ErrConversationLoopDetected = errors.New("conversation chain loop detected")
 )
 
 type PeerPolicy struct {
@@ -198,6 +199,38 @@ func (e *Engine) ValidateHops(hopChain []string, maxHops int) error {
 	}
 	if len(hopChain) >= limit {
 		return fmt.Errorf("%w: len=%d max=%d", ErrMaxHopsExceeded, len(hopChain), limit)
+	}
+	return nil
+}
+
+// ValidateConversationChain prevents infinite recursion and self-targeting when coordinator
+// conversations chain tasks through orchd. It enforces bounded depth against MaxHops and
+// rejects cycles (including a coordinator targeting its own conversation_id).
+func (e *Engine) ValidateConversationChain(chain []string, chainDepth int, targetConvID string, reqMaxHops int) error {
+	if reqMaxHops > e.MaxHops {
+		return fmt.Errorf("%w: requested max_hops=%d exceeds configured limit=%d", ErrMaxHopsExceeded, reqMaxHops, e.MaxHops)
+	}
+	limit := e.EffectiveMaxHops(reqMaxHops)
+	seen := make(map[string]bool, len(chain))
+	for _, raw := range chain {
+		cid := strings.TrimSpace(raw)
+		if cid == "" {
+			continue
+		}
+		if seen[cid] {
+			return fmt.Errorf("%w: duplicate conversation %q in chain %v", ErrConversationLoopDetected, cid, chain)
+		}
+		seen[cid] = true
+	}
+	effectiveDepth := chainDepth
+	if len(seen) > effectiveDepth {
+		effectiveDepth = len(seen)
+	}
+	if target := strings.TrimSpace(targetConvID); target != "" && seen[target] {
+		return fmt.Errorf("%w: target conversation %q already in caller chain %v", ErrConversationLoopDetected, target, chain)
+	}
+	if effectiveDepth >= limit {
+		return fmt.Errorf("%w: conversation chain depth=%d reached max_hops=%d", ErrMaxHopsExceeded, effectiveDepth, limit)
 	}
 	return nil
 }
