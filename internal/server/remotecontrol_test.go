@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +24,8 @@ import (
 type stubRCBackend struct {
 	mu           sync.Mutex
 	unit         remotecontrol.UnitInfo
+	startCalls   int
+	stopCalls    int
 	restartCalls int
 }
 
@@ -29,6 +33,26 @@ func (s *stubRCBackend) ShowUnit(ctx context.Context, unit string) (remotecontro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.unit, nil
+}
+
+func (s *stubRCBackend) StartUnit(ctx context.Context, unit string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startCalls++
+	s.unit.ActiveState = "active"
+	s.unit.SubState = "running"
+	s.unit.MainPID = 800 + s.startCalls
+	return nil
+}
+
+func (s *stubRCBackend) StopUnit(ctx context.Context, unit string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopCalls++
+	s.unit.ActiveState = "inactive"
+	s.unit.SubState = "dead"
+	s.unit.MainPID = 0
+	return nil
 }
 
 func (s *stubRCBackend) RestartUnit(ctx context.Context, unit string) error {
@@ -72,7 +96,7 @@ func (p *stubRCProbe) Now() time.Time {
 }
 
 func (p *stubRCProbe) SuspendOffset() (time.Duration, error) { return 0, nil }
-func (p *stubRCProbe) NetworkFingerprint() string              { return "eth0=10.0.0.1" }
+func (p *stubRCProbe) NetworkFingerprint() string            { return "eth0=10.0.0.1" }
 func (p *stubRCProbe) CheckInternet(ctx context.Context, addr string) bool {
 	return true
 }
@@ -259,4 +283,132 @@ func TestRemoteControlLocalPeerProxyAndPolicy(t *testing.T) {
 		t.Fatalf("expected 201 for remote_control.status task, got %d", taskResp.StatusCode)
 	}
 	taskResp.Body.Close()
+}
+
+type stubActivityProbe struct {
+	mu   sync.Mutex
+	snap remotecontrol.ActivitySnapshot
+}
+
+func (p *stubActivityProbe) ProbeActivity(ctx context.Context, now time.Time) remotecontrol.ActivitySnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.snap
+}
+
+func TestRemoteControlWakeAndStandbyEndpoints(t *testing.T) {
+	tmp := t.TempDir()
+	nodeCfg := config.DefaultNodeConfig()
+	nodeCfg.NodeID = "node-wake"
+	nodeCfg.StateDB = filepath.Join(tmp, "state.db")
+	nodeCfg.RuntimeDir = filepath.Join(tmp, "run")
+	nodeCfg.RemoteControlWatchdog.IdleStopAfter = "60m"
+	nodeCfg.RemoteControlWatchdog.StartInStandby = true
+	bundle := &config.Bundle{
+		Node:         nodeCfg,
+		Capabilities: config.DefaultCapabilitiesConfig(),
+		LocalToken:   "secret-local-token-never-leaked",
+		SecretsDir:   filepath.Join(tmp, "secrets"),
+	}
+	st, err := state.Open(nodeCfg.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pol := policy.New(nodeCfg.NodeID, 4, nil, nil, nil)
+	reg := registry.New(bundle.Capabilities.Capabilities, time.Minute)
+	mgr := worker.New(nodeCfg, st, pol, reg)
+	srv := New(bundle, st, pol, reg, mgr, nil)
+
+	be := &stubRCBackend{
+		unit: remotecontrol.UnitInfo{
+			LoadState:     "loaded",
+			UnitFileState: "enabled",
+			ActiveState:   "inactive",
+			SubState:      "dead",
+		},
+	}
+	pr := &stubRCProbe{now: time.Date(2026, 11, 22, 12, 0, 0, 0, time.Local)}
+	act := &stubActivityProbe{}
+	rc := remotecontrol.NewWithDeps(nodeCfg.RemoteControlWatchdog, be, pr, nil)
+	rc.SetPostRestartWait(0)
+	rc.SetActivityProbe(act)
+	srv.SetRemoteControl(rc)
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. GET /v1/remote-control/wake (JSON) returns standby status without starting daemon.
+	getJSON := doReq(t, ts, bundle.LocalToken, "GET", "/v1/remote-control/wake", nil)
+	rawJSON, _ := io.ReadAll(getJSON.Body)
+	getJSON.Body.Close()
+	if getJSON.StatusCode != http.StatusOK {
+		t.Fatalf("GET wake JSON status=%d body=%s", getJSON.StatusCode, string(rawJSON))
+	}
+	if strings.Contains(string(rawJSON), bundle.LocalToken) {
+		t.Fatalf("wake response must never leak local token")
+	}
+	var payload wakeWebhookPayload
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		t.Fatalf("unmarshal wake JSON: %v", err)
+	}
+	if payload.Status != "standby" || payload.Action != "status" || !payload.Standby || be.startCalls != 0 {
+		t.Fatalf("unexpected GET wake JSON: %+v startCalls=%d", payload, be.startCalls)
+	}
+
+	// 2. GET /v1/remote-control/wake with Accept: text/html returns phone-friendly HTML card.
+	reqHTML, _ := http.NewRequest("GET", ts.URL+"/v1/remote-control/wake", nil)
+	reqHTML.Header.Set("Authorization", "Bearer "+bundle.LocalToken)
+	reqHTML.Header.Set("Accept", "text/html,application/xhtml+xml")
+	respHTML, err := http.DefaultClient.Do(reqHTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyHTML, _ := io.ReadAll(respHTML.Body)
+	respHTML.Body.Close()
+	if respHTML.StatusCode != http.StatusOK || !strings.Contains(respHTML.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("expected text/html status card, status=%d ct=%q", respHTML.StatusCode, respHTML.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(bodyHTML), "STANDBY") || !strings.Contains(string(bodyHTML), "Wake Remote Control") {
+		t.Fatalf("unexpected HTML card body: %s", string(bodyHTML))
+	}
+	if strings.Contains(string(bodyHTML), bundle.LocalToken) {
+		t.Fatalf("HTML card must never leak local token")
+	}
+
+	// 3. POST /v1/remote-control/wake wakes daemon (action=started), second POST is already_running.
+	post1 := doReq(t, ts, bundle.LocalToken, "POST", "/v1/remote-control/wake", map[string]any{"reason": "phone_tap"})
+	var p1 wakeWebhookPayload
+	_ = json.NewDecoder(post1.Body).Decode(&p1)
+	post1.Body.Close()
+	if post1.StatusCode != http.StatusOK || p1.Status != "awake" || p1.Action != "started" || p1.Standby || be.startCalls != 1 {
+		t.Fatalf("unexpected POST wake 1: code=%d payload=%+v startCalls=%d", post1.StatusCode, p1, be.startCalls)
+	}
+
+	post2 := doReq(t, ts, bundle.LocalToken, "POST", "/v1/remote-control/wake", map[string]any{"reason": "phone_tap"})
+	var p2 wakeWebhookPayload
+	_ = json.NewDecoder(post2.Body).Decode(&p2)
+	post2.Body.Close()
+	if post2.StatusCode != http.StatusOK || p2.Status != "awake" || p2.Action != "already_running" || be.startCalls != 1 {
+		t.Fatalf("unexpected POST wake 2: code=%d payload=%+v startCalls=%d", post2.StatusCode, p2, be.startCalls)
+	}
+
+	// 4. POST /v1/remote-control/standby returns 409 Conflict when busy, 200 OK when idle.
+	act.mu.Lock()
+	act.snap = remotecontrol.ActivitySnapshot{ActiveWorkers: 1}
+	act.mu.Unlock()
+	busyResp := doReq(t, ts, bundle.LocalToken, "POST", "/v1/remote-control/standby", map[string]any{"reason": "manual"})
+	busyResp.Body.Close()
+	if busyResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when active worker present, got %d", busyResp.StatusCode)
+	}
+
+	act.mu.Lock()
+	act.snap = remotecontrol.ActivitySnapshot{}
+	act.mu.Unlock()
+	okStandby := doReq(t, ts, bundle.LocalToken, "POST", "/v1/remote-control/standby", map[string]any{"reason": "manual"})
+	okStandby.Body.Close()
+	if okStandby.StatusCode != http.StatusOK || be.stopCalls != 1 {
+		t.Fatalf("expected 200 on standby when idle, code=%d stopCalls=%d", okStandby.StatusCode, be.stopCalls)
+	}
 }

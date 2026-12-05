@@ -22,14 +22,19 @@ import (
 )
 
 type RemoteControlWatchdogConfig struct {
-	Enabled            *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	UnitName           string `yaml:"unit_name,omitempty" json:"unit_name,omitempty"`
-	CheckIntervalSec   int    `yaml:"check_interval_sec,omitempty" json:"check_interval_sec,omitempty"`
-	StaleDisconnectSec int    `yaml:"stale_disconnect_sec,omitempty" json:"stale_disconnect_sec,omitempty"`
-	PostWakeGraceSec   int    `yaml:"post_wake_grace_sec,omitempty" json:"post_wake_grace_sec,omitempty"`
-	RestartCooldownSec int    `yaml:"restart_cooldown_sec,omitempty" json:"restart_cooldown_sec,omitempty"`
-	ProbeAddr          string `yaml:"probe_addr,omitempty" json:"probe_addr,omitempty"`
-	AllowPeerRestart   *bool  `yaml:"allow_peer_restart,omitempty" json:"allow_peer_restart,omitempty"`
+	Enabled            *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	UnitName           string   `yaml:"unit_name,omitempty" json:"unit_name,omitempty"`
+	CheckIntervalSec   int      `yaml:"check_interval_sec,omitempty" json:"check_interval_sec,omitempty"`
+	StaleDisconnectSec int      `yaml:"stale_disconnect_sec,omitempty" json:"stale_disconnect_sec,omitempty"`
+	PostWakeGraceSec   int      `yaml:"post_wake_grace_sec,omitempty" json:"post_wake_grace_sec,omitempty"`
+	RestartCooldownSec int      `yaml:"restart_cooldown_sec,omitempty" json:"restart_cooldown_sec,omitempty"`
+	ProbeAddr          string   `yaml:"probe_addr,omitempty" json:"probe_addr,omitempty"`
+	AllowPeerRestart   *bool    `yaml:"allow_peer_restart,omitempty" json:"allow_peer_restart,omitempty"`
+	IdleStopAfter      string   `yaml:"idle_stop_after,omitempty" json:"idle_stop_after,omitempty"`
+	StartInStandby     bool     `yaml:"start_in_standby,omitempty" json:"start_in_standby,omitempty"`
+	ScheduleLead       string   `yaml:"schedule_lead,omitempty" json:"schedule_lead,omitempty"`
+	ActivityWatchPaths []string `yaml:"activity_watch_paths,omitempty" json:"activity_watch_paths,omitempty"`
+	IdleGuardCommand   string   `yaml:"idle_guard_command,omitempty" json:"idle_guard_command,omitempty"`
 }
 
 func boolPtr(v bool) *bool {
@@ -61,6 +66,37 @@ func (c RemoteControlWatchdogConfig) PeerRestartAllowed() bool {
 		return true
 	}
 	return *c.AllowPeerRestart
+}
+
+// IdleStopDuration returns the configured idle-stop threshold, or 0 when disabled.
+func (c RemoteControlWatchdogConfig) IdleStopDuration() time.Duration {
+	raw := strings.TrimSpace(c.IdleStopAfter)
+	if raw == "" || raw == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	return d
+}
+
+// IdleStopEnabled reports whether automatic idle-stop into standby is configured.
+func (c RemoteControlWatchdogConfig) IdleStopEnabled() bool {
+	return c.IdleStopDuration() > 0
+}
+
+// ScheduleLeadDuration returns the lead window before scheduled jobs during which idle-stop is vetoed.
+func (c RemoteControlWatchdogConfig) ScheduleLeadDuration() time.Duration {
+	raw := strings.TrimSpace(c.ScheduleLead)
+	if raw == "" {
+		return 5 * time.Minute
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 5 * time.Minute
+	}
+	return d
 }
 
 func (c RemoteControlWatchdogConfig) Normalized() (RemoteControlWatchdogConfig, error) {
@@ -103,6 +139,49 @@ func (c RemoteControlWatchdogConfig) Normalized() (RemoteControlWatchdogConfig, 
 	if out.ProbeAddr == "" {
 		out.ProbeAddr = "jetski-webchannel.googleapis.com:443"
 	}
+	out.IdleStopAfter = strings.TrimSpace(out.IdleStopAfter)
+	if out.IdleStopAfter == "0" || out.IdleStopAfter == "0s" || out.IdleStopAfter == "0m" {
+		out.IdleStopAfter = ""
+	}
+	if out.IdleStopAfter != "" {
+		d, err := time.ParseDuration(out.IdleStopAfter)
+		if err != nil {
+			return out, fmt.Errorf("invalid remote_control_watchdog.idle_stop_after %q: %w", out.IdleStopAfter, err)
+		}
+		if d < 0 {
+			return out, fmt.Errorf("invalid remote_control_watchdog.idle_stop_after %q: must be positive", out.IdleStopAfter)
+		}
+		if d == 0 {
+			out.IdleStopAfter = ""
+		}
+	}
+	out.ScheduleLead = strings.TrimSpace(out.ScheduleLead)
+	if out.ScheduleLead != "" {
+		d, err := time.ParseDuration(out.ScheduleLead)
+		if err != nil {
+			return out, fmt.Errorf("invalid remote_control_watchdog.schedule_lead %q: %w", out.ScheduleLead, err)
+		}
+		if d < 0 {
+			return out, fmt.Errorf("invalid remote_control_watchdog.schedule_lead %q: must be non-negative", out.ScheduleLead)
+		}
+	}
+	if len(out.ActivityWatchPaths) > 0 {
+		cleanPaths := make([]string, 0, len(out.ActivityWatchPaths))
+		seen := make(map[string]bool, len(out.ActivityWatchPaths))
+		for _, p := range out.ActivityWatchPaths {
+			s := strings.TrimSpace(p)
+			if s == "" {
+				continue
+			}
+			expanded := ExpandPath(s)
+			if !seen[expanded] {
+				seen[expanded] = true
+				cleanPaths = append(cleanPaths, expanded)
+			}
+		}
+		out.ActivityWatchPaths = cleanPaths
+	}
+	out.IdleGuardCommand = strings.TrimSpace(out.IdleGuardCommand)
 	return out, nil
 }
 
@@ -215,15 +294,15 @@ type CapabilitiesConfig struct {
 }
 
 type PeerDef struct {
-	NodeID              string   `yaml:"node_id" json:"node_id"`
-	PrimaryURL          string   `yaml:"primary_url,omitempty" json:"primary_url,omitempty"`
-	FallbackURL         string   `yaml:"fallback_url,omitempty" json:"fallback_url,omitempty"`
-	URLs                []string `yaml:"urls,omitempty" json:"urls,omitempty"`
-	TLSServerName       string   `yaml:"tls_server_name,omitempty" json:"tls_server_name,omitempty"`
-	DialTimeoutMS       int      `yaml:"dial_timeout_ms,omitempty" json:"dial_timeout_ms,omitempty"`
-	Enabled             bool     `yaml:"enabled" json:"enabled"`
-	AllowRelay          bool     `yaml:"allow_relay,omitempty" json:"allow_relay,omitempty"`
-	AllowLocalOnly      bool     `yaml:"allow_local_only,omitempty" json:"allow_local_only,omitempty"`
+	NodeID               string   `yaml:"node_id" json:"node_id"`
+	PrimaryURL           string   `yaml:"primary_url,omitempty" json:"primary_url,omitempty"`
+	FallbackURL          string   `yaml:"fallback_url,omitempty" json:"fallback_url,omitempty"`
+	URLs                 []string `yaml:"urls,omitempty" json:"urls,omitempty"`
+	TLSServerName        string   `yaml:"tls_server_name,omitempty" json:"tls_server_name,omitempty"`
+	DialTimeoutMS        int      `yaml:"dial_timeout_ms,omitempty" json:"dial_timeout_ms,omitempty"`
+	Enabled              bool     `yaml:"enabled" json:"enabled"`
+	AllowRelay           bool     `yaml:"allow_relay,omitempty" json:"allow_relay,omitempty"`
+	AllowLocalOnly       bool     `yaml:"allow_local_only,omitempty" json:"allow_local_only,omitempty"`
 	AllowedCapabilities  []string `yaml:"allowed_capabilities,omitempty" json:"allowed_capabilities,omitempty"`
 	AllowedPaths         []string `yaml:"allowed_paths,omitempty" json:"allowed_paths,omitempty"`
 	AllowedConversations []string `yaml:"allowed_conversations,omitempty" json:"allowed_conversations,omitempty"`

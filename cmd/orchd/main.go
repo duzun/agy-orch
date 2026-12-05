@@ -66,8 +66,8 @@ Subcommands:
   mcp     Start the stdio MCP server forwarding to local orchd
   ctl     Local control & emergency kill-switch CLI:
             health | capabilities | sessions | profile | peers | peer-capabilities |
-            rc-status | rc-restart | tasks | status | submit | approve |
-            cancel | stop-all | audit | ca-init | cert-issue | cert-info`)
+            rc-status | rc-restart | rc-wake | rc-standby | tasks | status | submit |
+            approve | cancel | stop-all | audit | ca-init | cert-issue | cert-info`)
 }
 
 func runServe(args []string) error {
@@ -134,6 +134,25 @@ func runServe(args []string) error {
 		_ = store.AppendAudit(actor, action, target, details)
 	})
 	rcWatchdog.SetAgyBin(bundle.Node.AgyBin)
+	watchPaths := append([]string(nil), bundle.Node.RemoteControlWatchdog.ActivityWatchPaths...)
+	if len(watchPaths) == 0 && strings.TrimSpace(bundle.Node.AgySummariesDB) != "" {
+		dbPath := bundle.Node.AgySummariesDB
+		watchPaths = append(watchPaths, dbPath, dbPath+"-wal", filepath.Join(filepath.Dir(dbPath), "brain"))
+	}
+	rcWatchdog.SetActivityProbe(&remotecontrol.CompositeActivityProbe{
+		ActiveWorkersFunc: mgr.ActiveCount,
+		TasksProbeFunc: func() (int, time.Time) {
+			active, lastTS, err := store.TaskActivitySummary()
+			if err != nil {
+				// Fail-safe on DB probe error: treat as active to avoid interrupting turns.
+				return 1, time.Now()
+			}
+			return active, lastTS
+		},
+		WatchPaths:       watchPaths,
+		IdleGuardCommand: bundle.Node.RemoteControlWatchdog.IdleGuardCommand,
+		ScheduleLead:     bundle.Node.RemoteControlWatchdog.ScheduleLeadDuration(),
+	})
 	mgr.SetRemoteControl(rcWatchdog)
 	srv := server.New(bundle, store, pol, reg, mgr, pc)
 	srv.SetRemoteControl(rcWatchdog)
@@ -226,7 +245,7 @@ func runCtl(args []string) error {
 		return err
 	}
 	if len(args) < 1 {
-		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
+		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|rc-wake|rc-standby|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -368,6 +387,24 @@ func runCtl(args []string) error {
 			return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/peers/"+url.PathEscape(nodeID)+"/remote-control/restart", body)
 		}
 		return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/remote-control/restart", body)
+	case "rc-wake":
+		fs := flag.NewFlagSet("rc-wake", flag.ExitOnError)
+		reason := fs.String("reason", "", "wake reason")
+		_ = fs.Parse(rest)
+		body := map[string]any{}
+		if strings.TrimSpace(*reason) != "" {
+			body["reason"] = strings.TrimSpace(*reason)
+		}
+		return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/remote-control/wake", body)
+	case "rc-standby":
+		fs := flag.NewFlagSet("rc-standby", flag.ExitOnError)
+		reason := fs.String("reason", "", "standby reason")
+		_ = fs.Parse(rest)
+		body := map[string]any{}
+		if strings.TrimSpace(*reason) != "" {
+			body["reason"] = strings.TrimSpace(*reason)
+		}
+		return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/remote-control/standby", body)
 	case "tasks":
 		fs := flag.NewFlagSet("tasks", flag.ExitOnError)
 		status := fs.String("status", "", "filter by status")

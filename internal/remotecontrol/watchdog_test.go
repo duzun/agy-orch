@@ -17,13 +17,19 @@ type fakeSystemd struct {
 	mu             sync.Mutex
 	unit           UnitInfo
 	showErr        error
+	startErr       error
+	stopErr        error
 	restartErr     error
 	rcStartOut     string
 	rcStartErr     error
 	journalTail    string
 	logPath        string
+	startCalls     int
+	stopCalls      int
 	restartCalls   int
 	rcStartCalls   int
+	onStart        func(*fakeSystemd)
+	onStop         func(*fakeSystemd)
 	onRestart      func(*fakeSystemd)
 	onStartRemoteC func(*fakeSystemd)
 }
@@ -35,6 +41,40 @@ func (f *fakeSystemd) ShowUnit(ctx context.Context, unit string) (UnitInfo, erro
 		return UnitInfo{}, f.showErr
 	}
 	return f.unit, nil
+}
+
+func (f *fakeSystemd) StartUnit(ctx context.Context, unit string) error {
+	f.mu.Lock()
+	f.startCalls++
+	err := f.startErr
+	cb := f.onStart
+	if err == nil && cb == nil {
+		f.unit.ActiveState = "active"
+		f.unit.SubState = "running"
+		f.unit.MainPID = 400 + f.startCalls
+	}
+	f.mu.Unlock()
+	if cb != nil {
+		cb(f)
+	}
+	return err
+}
+
+func (f *fakeSystemd) StopUnit(ctx context.Context, unit string) error {
+	f.mu.Lock()
+	f.stopCalls++
+	err := f.stopErr
+	cb := f.onStop
+	if err == nil && cb == nil {
+		f.unit.ActiveState = "inactive"
+		f.unit.SubState = "dead"
+		f.unit.MainPID = 0
+	}
+	f.mu.Unlock()
+	if cb != nil {
+		cb(f)
+	}
+	return err
 }
 
 func (f *fakeSystemd) RestartUnit(ctx context.Context, unit string) error {
@@ -748,5 +788,264 @@ func TestWatchdogAuthBlockedRecoversOnDesktopSessionAndPeriodicRetry(t *testing.
 	_ = w2.EvaluateOnce(context.Background())
 	if be2.rcStartCalls != 2 {
 		t.Fatalf("expected periodic slow-cadence retry after 10m, calls=%d", be2.rcStartCalls)
+	}
+}
+
+type fakeActivityProbe struct {
+	mu   sync.Mutex
+	snap ActivitySnapshot
+}
+
+func (p *fakeActivityProbe) Set(snap ActivitySnapshot) {
+	p.mu.Lock()
+	p.snap = snap
+	p.mu.Unlock()
+}
+
+func (p *fakeActivityProbe) ProbeActivity(ctx context.Context, now time.Time) ActivitySnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.snap
+}
+
+func TestWatchdogIdleStopStateMachineAndFourSignalVeto(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.Local)
+	dir := t.TempDir()
+	// Signaling keepalive log line should NOT prevent idle-stop.
+	lp := writeFakeLog(t, dir, "I1122 12:00:00.000000      30 remote_control_v2.go:2235] [rc] Connection status: Connected\n")
+
+	cfg := config.DefaultRemoteControlWatchdogConfig()
+	cfg.IdleStopAfter = "60m"
+
+	be := &fakeSystemd{
+		unit: UnitInfo{
+			LoadState:     "loaded",
+			UnitFileState: "enabled",
+			ActiveState:   "active",
+			SubState:      "running",
+			MainPID:       101,
+		},
+		logPath: lp,
+	}
+	pr := &fakeProbe{now: now, fp: "eth0=198.51.100.1", internet: true}
+	act := &fakeActivityProbe{}
+	appendKeepalive := func(ts time.Time) {
+		f, err := os.OpenFile(lp, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("I" + ts.Format("0102 15:04:05.000000") + "      30 remote_control_v2.go:900] Applying refreshed authorized key bundle from the signaling poll\n")
+		_ = f.Close()
+	}
+	var audits []string
+	w := NewWithDeps(cfg, be, pr, func(actor, action, target string, details any) {
+		audits = append(audits, action)
+	})
+	w.SetPostRestartWait(0)
+	w.SetActivityProbe(act)
+
+	// Baseline tick seeds activity at t=0.
+	st := w.EvaluateOnce(context.Background())
+	if st.Standby || st.Health != "healthy" || !st.IdleStopEnabled || st.IdleStopAfterSec != 3600 {
+		t.Fatalf("unexpected initial idle-stop status: %+v", st)
+	}
+
+	// Signal 1 veto: active worker prevents stop even past 60m.
+	pr.Advance(65 * time.Minute)
+	appendKeepalive(pr.Now())
+	act.Set(ActivitySnapshot{ActiveWorkers: 1})
+	st = w.EvaluateOnce(context.Background())
+	if st.Standby || be.stopCalls != 0 || st.IdleVetoReason != "active_workers" {
+		t.Fatalf("expected active_workers veto, stopCalls=%d st=%+v", be.stopCalls, st)
+	}
+
+	// Signal 2 veto: pending/awaiting_approval task prevents stop.
+	pr.Advance(65 * time.Minute)
+	appendKeepalive(pr.Now())
+	act.Set(ActivitySnapshot{ActiveTasks: 2})
+	st = w.EvaluateOnce(context.Background())
+	if st.Standby || be.stopCalls != 0 || st.IdleVetoReason != "active_tasks" {
+		t.Fatalf("expected active_tasks veto, stopCalls=%d st=%+v", be.stopCalls, st)
+	}
+
+	// Signal 3 veto: recent transcript/DB user activity within 60m prevents stop.
+	pr.Advance(65 * time.Minute)
+	appendKeepalive(pr.Now())
+	act.Set(ActivitySnapshot{LastUserActivity: pr.Now().Add(-20 * time.Minute)})
+	st = w.EvaluateOnce(context.Background())
+	if st.Standby || be.stopCalls != 0 {
+		t.Fatalf("expected recent LastUserActivity to keep active, stopCalls=%d st=%+v", be.stopCalls, st)
+	}
+
+	// Signal 4 veto: scheduled job due soon prevents stop even when idle > 60m.
+	pr.Advance(45 * time.Minute) // now 65m since LastUserActivity
+	appendKeepalive(pr.Now())
+	act.Set(ActivitySnapshot{ScheduledDueSoon: true, ScheduledReason: "cron_due_in_3m"})
+	st = w.EvaluateOnce(context.Background())
+	if st.Standby || be.stopCalls != 0 || st.IdleVetoReason != "cron_due_in_3m" {
+		t.Fatalf("expected scheduled_due_soon veto, stopCalls=%d st=%+v", be.stopCalls, st)
+	}
+
+	// Clear all vetoes & emit a periodic signaling key-bundle refresh: must still idle-stop!
+	appendKeepalive(pr.Now())
+
+	act.Set(ActivitySnapshot{})
+	st = w.EvaluateOnce(context.Background())
+	if !st.Standby || st.Health != "standby" || be.stopCalls != 1 || st.IdleStops != 1 {
+		t.Fatalf("expected transition to standby, stopCalls=%d st=%+v", be.stopCalls, st)
+	}
+
+	// Subsequent watchdog ticks while in standby MUST NOT auto-restart the stopped unit.
+	pr.Advance(30 * time.Minute)
+	st = w.EvaluateOnce(context.Background())
+	if !st.Standby || st.Health != "standby" || be.restartCalls != 0 || be.rcStartCalls != 0 || be.startCalls != 0 {
+		t.Fatalf("expected standby to suppress auto-restart, start=%d restart=%d rcStart=%d st=%+v",
+			be.startCalls, be.restartCalls, be.rcStartCalls, st)
+	}
+
+	// Idempotent WakeNow starts unit once, then second WakeNow is a no-op ("already_running").
+	wake1, err := w.WakeNow(context.Background(), "local", "phone_webhook")
+	if err != nil || wake1.Action != "started" || wake1.Status.Standby || wake1.Status.Unit.ActiveState != "active" || be.startCalls != 1 {
+		t.Fatalf("unexpected first wake: res=%+v err=%v startCalls=%d", wake1, err, be.startCalls)
+	}
+	wake2, err := w.WakeNow(context.Background(), "local", "phone_webhook")
+	if err != nil || wake2.Action != "already_running" || be.startCalls != 1 {
+		t.Fatalf("expected second wake to be idempotent already_running, res=%+v err=%v startCalls=%d", wake2, err, be.startCalls)
+	}
+
+	// StandbyNow refuses when busy (never stops mid-turn).
+	act.Set(ActivitySnapshot{ActiveWorkers: 1})
+	if _, err := w.StandbyNow(context.Background(), "local", "manual"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ErrBusy on StandbyNow with active worker, got %v", err)
+	}
+
+	// StandbyNow succeeds when idle.
+	act.Set(ActivitySnapshot{})
+	stStandby, err := w.StandbyNow(context.Background(), "local", "manual")
+	if err != nil || !stStandby.Standby || stStandby.Health != "standby" || be.stopCalls != 2 {
+		t.Fatalf("expected StandbyNow success, err=%v stopCalls=%d st=%+v", err, be.stopCalls, stStandby)
+	}
+
+	// Check audit recorded idle_stop, wake, standby.
+	seen := map[string]bool{}
+	for _, a := range audits {
+		seen[a] = true
+	}
+	for _, want := range []string{"remote_control.idle_stop", "remote_control.wake", "remote_control.standby"} {
+		if !seen[want] {
+			t.Fatalf("expected audit action %q, got %v", want, audits)
+		}
+	}
+}
+
+func TestWatchdogConcurrentWakeCoalesces(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.Local)
+	cfg := config.DefaultRemoteControlWatchdogConfig()
+	cfg.IdleStopAfter = "60m"
+	cfg.StartInStandby = true
+
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	be := &fakeSystemd{
+		unit: UnitInfo{
+			LoadState:     "loaded",
+			UnitFileState: "enabled",
+			ActiveState:   "inactive",
+			SubState:      "dead",
+		},
+		onStart: func(f *fakeSystemd) {
+			close(startedCh)
+			<-releaseCh
+			f.mu.Lock()
+			f.unit.ActiveState = "active"
+			f.unit.SubState = "running"
+			f.unit.MainPID = 555
+			f.mu.Unlock()
+		},
+	}
+	pr := &fakeProbe{now: now, fp: "eth0=198.51.100.1", internet: true}
+	w := NewWithDeps(cfg, be, pr, nil)
+	w.SetPostRestartWait(0)
+
+	// StartInStandby must NOT auto-start on EvaluateOnce.
+	st0 := w.EvaluateOnce(context.Background())
+	if !st0.Standby || st0.Health != "standby" || be.startCalls != 0 || be.restartCalls != 0 {
+		t.Fatalf("expected StartInStandby to keep daemon stopped, st=%+v", st0)
+	}
+
+	var wg sync.WaitGroup
+	res1Ch := make(chan WakeResult, 1)
+	res2Ch := make(chan WakeResult, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r, err := w.WakeNow(context.Background(), "local", "req1")
+		if err != nil {
+			t.Errorf("wake 1 err: %v", err)
+		}
+		res1Ch <- r
+	}()
+	<-startedCh
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		r, err := w.WakeNow(context.Background(), "local", "req2")
+		if err != nil {
+			t.Errorf("wake 2 err: %v", err)
+		}
+		res2Ch <- r
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseCh)
+	wg.Wait()
+
+	r1 := <-res1Ch
+	r2 := <-res2Ch
+	if be.startCalls != 1 {
+		t.Fatalf("expected coalesced concurrent wakes to call StartUnit once, got %d", be.startCalls)
+	}
+	if r1.Action != "started" || r2.Action != "coalesced" {
+		t.Fatalf("expected started + coalesced, got r1=%q r2=%q", r1.Action, r2.Action)
+	}
+	if r2.Status.Unit.ActiveState != "active" || r2.Status.Standby {
+		t.Fatalf("expected coalesced caller to observe awake status, got %+v", r2.Status)
+	}
+}
+
+func TestCompositeActivityProbeWatchPathsAndGuardCommand(t *testing.T) {
+	dir := t.TempDir()
+	txDir := filepath.Join(dir, "conv-1", ".system_generated", "logs")
+	if err := os.MkdirAll(txDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	txFile := filepath.Join(txDir, "transcript.jsonl")
+	if err := os.WriteFile(txFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantTS := time.Now().Truncate(time.Second)
+	if err := os.Chtimes(txFile, wantTS, wantTS); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &CompositeActivityProbe{
+		ActiveWorkersFunc: func() int { return 0 },
+		TasksProbeFunc:    func() (int, time.Time) { return 0, time.Time{} },
+		WatchPaths:        []string{dir},
+		IdleGuardCommand:  "echo job_in_2m; exit 1",
+		ScheduleLead:      5 * time.Minute,
+	}
+	snap := p.ProbeActivity(context.Background(), time.Now())
+	if !snap.LastUserActivity.Equal(wantTS) {
+		t.Fatalf("expected transcript mtime %v, got %v", wantTS, snap.LastUserActivity)
+	}
+	if !snap.ScheduledDueSoon || snap.ScheduledReason != "job_in_2m" {
+		t.Fatalf("expected guard command veto, got %+v", snap)
+	}
+
+	p.IdleGuardCommand = "exit 0"
+	snap2 := p.ProbeActivity(context.Background(), time.Now())
+	if snap2.ScheduledDueSoon {
+		t.Fatalf("expected exit 0 guard command not to veto, got %+v", snap2)
 	}
 }

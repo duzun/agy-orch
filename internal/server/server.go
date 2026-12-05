@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -185,6 +186,9 @@ func (s *Server) routes() {
 	s.localMux.HandleFunc("GET /v1/peers/{id}/capabilities", s.handlePeerCapabilities)
 	s.localMux.HandleFunc("GET /v1/remote-control", s.handleRemoteControlStatus)
 	s.localMux.HandleFunc("POST /v1/remote-control/restart", s.handleRemoteControlRestart)
+	s.localMux.HandleFunc("GET /v1/remote-control/wake", s.handleRemoteControlWakeStatus)
+	s.localMux.HandleFunc("POST /v1/remote-control/wake", s.handleRemoteControlWake)
+	s.localMux.HandleFunc("POST /v1/remote-control/standby", s.handleRemoteControlStandby)
 	s.localMux.HandleFunc("GET /v1/peers/{id}/remote-control", s.handlePeerRemoteControlStatus)
 	s.localMux.HandleFunc("POST /v1/peers/{id}/remote-control/restart", s.handlePeerRemoteControlRestart)
 
@@ -1604,6 +1608,259 @@ func (s *Server) handleRemoteControlRestart(w http.ResponseWriter, r *http.Reque
 			status = http.StatusForbidden
 		}
 		writeJSON(w, status, map[string]any{
+			"error":          err.Error(),
+			"node_id":        s.bundle.Node.NodeID,
+			"remote_control": st,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":        s.bundle.Node.NodeID,
+		"remote_control": st,
+	})
+}
+
+type wakeWebhookPayload struct {
+	Status           string `json:"status"`
+	Action           string `json:"action,omitempty"`
+	NodeID           string `json:"node_id"`
+	Health           string `json:"health"`
+	Standby          bool   `json:"standby"`
+	UnitState        string `json:"unit_state"`
+	ActiveSince      string `json:"active_since,omitempty"`
+	IdleStopEnabled  bool   `json:"idle_stop_enabled,omitempty"`
+	IdleStopAfterSec int    `json:"idle_stop_after_sec,omitempty"`
+	IdleForSec       int    `json:"idle_for_sec,omitempty"`
+	IdleStopETA      string `json:"idle_stop_eta,omitempty"`
+	IdleVetoReason   string `json:"idle_veto_reason,omitempty"`
+	Error            string `json:"error,omitempty"`
+}
+
+func buildWakePayload(nodeID, action string, st remotecontrol.Status, safeErr string) wakeWebhookPayload {
+	status := "unknown"
+	switch {
+	case st.Standby && st.Unit.ActiveState != "active":
+		status = "standby"
+	case st.Health == "auth_required":
+		status = "auth_required"
+	case st.Unit.ActiveState == "active":
+		status = "awake"
+	case st.Unit.ActiveState == "activating":
+		status = "waking"
+	case st.Health == "not_installed":
+		status = "not_installed"
+	case st.Unit.ActiveState != "":
+		status = st.Unit.ActiveState
+	}
+	return wakeWebhookPayload{
+		Status:           status,
+		Action:           action,
+		NodeID:           nodeID,
+		Health:           st.Health,
+		Standby:          st.Standby,
+		UnitState:        st.Unit.ActiveState,
+		ActiveSince:      st.Unit.ActiveSince,
+		IdleStopEnabled:  st.IdleStopEnabled,
+		IdleStopAfterSec: st.IdleStopAfterSec,
+		IdleForSec:       st.IdleForSec,
+		IdleStopETA:      st.IdleStopETA,
+		IdleVetoReason:   st.IdleVetoReason,
+		Error:            safeErr,
+	}
+}
+
+func prefersHTML(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "json") {
+		return false
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "text/html")
+}
+
+func writeWakeHTML(w http.ResponseWriter, code int, p wakeWebhookPayload) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+
+	badgeColor := "#6b7280"
+	label := strings.ToUpper(p.Status)
+	btnLabel := "Wake Remote Control"
+	switch p.Status {
+	case "awake":
+		badgeColor = "#16a34a"
+		label = "AWAKE"
+		btnLabel = "Keep Awake / Refresh"
+	case "standby":
+		badgeColor = "#2563eb"
+		label = "STANDBY"
+	case "waking":
+		badgeColor = "#d97706"
+		label = "WAKING"
+	case "auth_required":
+		badgeColor = "#dc2626"
+		label = "AUTH REQUIRED"
+	}
+
+	var details strings.Builder
+	details.WriteString("<div class=\"meta\">Unit: <strong>" + html.EscapeString(p.UnitState) + "</strong>")
+	if p.Action != "" && p.Action != "status" {
+		details.WriteString(" &middot; Action: <strong>" + html.EscapeString(p.Action) + "</strong>")
+	}
+	details.WriteString("</div>")
+	if p.IdleStopEnabled {
+		if p.IdleStopETA != "" {
+			details.WriteString("<div class=\"meta\">Auto-standby ETA: <code>" + html.EscapeString(p.IdleStopETA) + "</code></div>")
+		} else if p.IdleVetoReason != "" {
+			details.WriteString("<div class=\"meta\">Active guard: <code>" + html.EscapeString(p.IdleVetoReason) + "</code></div>")
+		} else if p.Standby {
+			details.WriteString("<div class=\"meta\">Daemon is sleeping in standby to save memory.</div>")
+		}
+	}
+	if p.Error != "" {
+		details.WriteString("<div class=\"err\">" + html.EscapeString(p.Error) + "</div>")
+	}
+
+	page := fmt.Sprintf(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>%s Remote Control</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;padding:16px;box-sizing:border-box}
+.card{width:100%%;max-width:360px;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px;box-shadow:0 12px 30px rgba(0,0,0,.35)}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.node{font-size:1.1rem;font-weight:700}
+.pill{padding:4px 10px;border-radius:999px;font-size:.78rem;font-weight:700;color:#fff;background:%s}
+.meta{font-size:.9rem;color:#cbd5e1;margin:8px 0}
+.err{margin-top:10px;padding:8px 10px;border-radius:8px;background:#450a0a;color:#fecaca;font-size:.85rem}
+button{margin-top:16px;width:100%%;padding:12px 14px;border:0;border-radius:10px;background:#2563eb;color:#fff;font-size:1rem;font-weight:600;cursor:pointer}
+button:active{opacity:.9}
+</style>
+</head>
+<body>
+<div class="card">
+<div class="hdr"><span class="node">%s</span><span class="pill">%s</span></div>
+%s
+<form method="POST"><button type="submit">%s</button></form>
+</div>
+</body>
+</html>`,
+		html.EscapeString(p.NodeID),
+		badgeColor,
+		html.EscapeString(p.NodeID),
+		html.EscapeString(label),
+		details.String(),
+		html.EscapeString(btnLabel),
+	)
+	_, _ = io.WriteString(w, page)
+}
+
+func (s *Server) handleRemoteControlWakeStatus(w http.ResponseWriter, r *http.Request) {
+	if s.rc == nil {
+		if prefersHTML(r) {
+			writeWakeHTML(w, http.StatusServiceUnavailable, wakeWebhookPayload{
+				Status: "unavailable",
+				Action: "status",
+				NodeID: s.bundle.Node.NodeID,
+				Error:  "remote-control watchdog not initialized",
+			})
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "remote-control watchdog not initialized"})
+		return
+	}
+	st := s.rc.ProbeNow(r.Context())
+	payload := buildWakePayload(s.bundle.Node.NodeID, "status", st, "")
+	if prefersHTML(r) {
+		writeWakeHTML(w, http.StatusOK, payload)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleRemoteControlWake(w http.ResponseWriter, r *http.Request) {
+	if s.rc == nil {
+		if prefersHTML(r) {
+			writeWakeHTML(w, http.StatusServiceUnavailable, wakeWebhookPayload{
+				Status: "unavailable",
+				Action: "error",
+				NodeID: s.bundle.Node.NodeID,
+				Error:  "remote-control watchdog not initialized",
+			})
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "remote-control watchdog not initialized"})
+		return
+	}
+	actor := actorFromCtx(r.Context())
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if r.Body != nil && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+	}
+	res, err := s.rc.WakeNow(r.Context(), actor, req.Reason)
+	if err != nil {
+		code := http.StatusInternalServerError
+		safeErr := "remote-control wake failed"
+		switch {
+		case errors.Is(err, remotecontrol.ErrNotInstalled):
+			code = http.StatusServiceUnavailable
+			safeErr = "remote-control daemon not installed"
+		case res.Status.Health == "auth_required":
+			code = http.StatusServiceUnavailable
+			safeErr = "remote-control authentication required on host"
+		}
+		payload := buildWakePayload(s.bundle.Node.NodeID, res.Action, res.Status, safeErr)
+		if prefersHTML(r) {
+			writeWakeHTML(w, code, payload)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, code, payload)
+		return
+	}
+	payload := buildWakePayload(s.bundle.Node.NodeID, res.Action, res.Status, "")
+	if prefersHTML(r) {
+		writeWakeHTML(w, http.StatusOK, payload)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleRemoteControlStandby(w http.ResponseWriter, r *http.Request) {
+	if s.rc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "remote-control watchdog not initialized"})
+		return
+	}
+	actor := actorFromCtx(r.Context())
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if r.Body != nil && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json: " + err.Error()})
+			return
+		}
+	}
+	st, err := s.rc.StandbyNow(r.Context(), actor, req.Reason)
+	if err != nil {
+		code := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, remotecontrol.ErrNotInstalled):
+			code = http.StatusServiceUnavailable
+		case errors.Is(err, remotecontrol.ErrBusy):
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]any{
 			"error":          err.Error(),
 			"node_id":        s.bundle.Node.NodeID,
 			"remote_control": st,

@@ -26,6 +26,7 @@ var (
 	ErrCooldownActive    = errors.New("remote-control restart cooldown active")
 	ErrNotInstalled      = errors.New("remote-control systemd unit not found")
 	ErrPeerRestartDenied = errors.New("peer restart of remote-control daemon is disabled by policy")
+	ErrBusy              = errors.New("remote-control standby refused: active work in progress")
 )
 
 type AuditFunc func(actor, action, target string, details any)
@@ -42,40 +43,53 @@ type UnitInfo struct {
 }
 
 type LogHealth struct {
-	State             string    `json:"state"`
-	LastConnectedAt   time.Time `json:"last_connected_at,omitempty"`
-	LastDisconnectAt  time.Time `json:"last_disconnect_at,omitempty"`
-	LastAuthLostAt    time.Time `json:"last_auth_lost_at,omitempty"`
-	LastActivityAt    time.Time `json:"last_activity_at,omitempty"`
-	LastError         string    `json:"last_error,omitempty"`
-	ReconnectFailures int       `json:"reconnect_failures"`
-	AuthLost          bool      `json:"auth_lost,omitempty"`
+	State                string    `json:"state"`
+	LastConnectedAt      time.Time `json:"last_connected_at,omitempty"`
+	LastDisconnectAt     time.Time `json:"last_disconnect_at,omitempty"`
+	LastAuthLostAt       time.Time `json:"last_auth_lost_at,omitempty"`
+	LastActivityAt       time.Time `json:"last_activity_at,omitempty"`
+	LastClientActivityAt time.Time `json:"last_client_activity_at,omitempty"`
+	LastError            string    `json:"last_error,omitempty"`
+	ReconnectFailures    int       `json:"reconnect_failures"`
+	AuthLost             bool      `json:"auth_lost,omitempty"`
 }
 
 type Status struct {
-	Enabled           bool     `json:"enabled"`
-	Managed           bool     `json:"managed"`
-	UnitName          string   `json:"unit_name"`
-	Health            string   `json:"health"`
-	Unit              UnitInfo `json:"unit"`
-	ConnectionState   string   `json:"connection_state"`
-	LastConnectedAt   string   `json:"last_connected_at,omitempty"`
-	LastDisconnectAt  string   `json:"last_disconnect_at,omitempty"`
-	LastActivityAt    string   `json:"last_activity_at,omitempty"`
-	LastError         string   `json:"last_error,omitempty"`
-	ReconnectFailures int      `json:"reconnect_failures"`
-	InternetReachable *bool    `json:"internet_reachable,omitempty"`
-	LastCheckAt       string   `json:"last_check_at,omitempty"`
-	LastRestartAt     string   `json:"last_restart_at,omitempty"`
-	LastRestartReason string   `json:"last_restart_reason,omitempty"`
-	AutoRestarts      int      `json:"auto_restarts"`
-	ManualRestarts    int      `json:"manual_restarts"`
-	WakeEvents        int      `json:"wake_events"`
-	NetworkChanges    int      `json:"network_changes"`
+	Enabled            bool     `json:"enabled"`
+	Managed            bool     `json:"managed"`
+	UnitName           string   `json:"unit_name"`
+	Health             string   `json:"health"`
+	Standby            bool     `json:"standby,omitempty"`
+	Unit               UnitInfo `json:"unit"`
+	ConnectionState    string   `json:"connection_state"`
+	LastConnectedAt    string   `json:"last_connected_at,omitempty"`
+	LastDisconnectAt   string   `json:"last_disconnect_at,omitempty"`
+	LastActivityAt     string   `json:"last_activity_at,omitempty"`
+	LastUserActivityAt string   `json:"last_user_activity_at,omitempty"`
+	LastWakeAt         string   `json:"last_wake_at,omitempty"`
+	LastIdleStopAt     string   `json:"last_idle_stop_at,omitempty"`
+	LastError          string   `json:"last_error,omitempty"`
+	ReconnectFailures  int      `json:"reconnect_failures"`
+	InternetReachable  *bool    `json:"internet_reachable,omitempty"`
+	LastCheckAt        string   `json:"last_check_at,omitempty"`
+	LastRestartAt      string   `json:"last_restart_at,omitempty"`
+	LastRestartReason  string   `json:"last_restart_reason,omitempty"`
+	AutoRestarts       int      `json:"auto_restarts"`
+	ManualRestarts     int      `json:"manual_restarts"`
+	WakeEvents         int      `json:"wake_events"`
+	NetworkChanges     int      `json:"network_changes"`
+	IdleStopEnabled    bool     `json:"idle_stop_enabled,omitempty"`
+	IdleStopAfterSec   int      `json:"idle_stop_after_sec,omitempty"`
+	IdleForSec         int      `json:"idle_for_sec,omitempty"`
+	IdleStopETA        string   `json:"idle_stop_eta,omitempty"`
+	IdleVetoReason     string   `json:"idle_veto_reason,omitempty"`
+	IdleStops          int      `json:"idle_stops,omitempty"`
 }
 
 type SystemdBackend interface {
 	ShowUnit(ctx context.Context, unit string) (UnitInfo, error)
+	StartUnit(ctx context.Context, unit string) error
+	StopUnit(ctx context.Context, unit string) error
 	RestartUnit(ctx context.Context, unit string) error
 	StartRemoteControl(ctx context.Context) (string, error)
 	ReadLogPath(mainPID int) string
@@ -292,6 +306,38 @@ func parseSystemdShow(raw string) UnitInfo {
 		}
 	}
 	return info
+}
+
+func (b *osSystemdBackend) StartUnit(ctx context.Context, unit string) error {
+	ctx2, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx2, "systemctl", "--user", "start", unit)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("systemctl start %s: %v (%s)", unit, err, msg)
+		}
+		return fmt.Errorf("systemctl start %s: %w", unit, err)
+	}
+	return nil
+}
+
+func (b *osSystemdBackend) StopUnit(ctx context.Context, unit string) error {
+	ctx2, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx2, "systemctl", "--user", "stop", unit)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return fmt.Errorf("systemctl stop %s: %v (%s)", unit, err, msg)
+		}
+		return fmt.Errorf("systemctl stop %s: %w", unit, err)
+	}
+	return nil
 }
 
 func (b *osSystemdBackend) RestartUnit(ctx context.Context, unit string) error {
@@ -540,6 +586,10 @@ func ParseLogHealth(path string, now time.Time) LogHealth {
 			continue
 		}
 
+		if isClientActivityLine(line) && ts.After(out.LastClientActivityAt) {
+			out.LastClientActivityAt = ts
+		}
+
 		if isConnectedLine(line) {
 			if ts.After(out.LastConnectedAt) {
 				out.LastConnectedAt = ts
@@ -611,6 +661,12 @@ func isConnectedLine(line string) bool {
 		strings.Contains(line, "TransportMultiplexer upgraded to authenticated WebRTC DataChannel")
 }
 
+// isClientActivityLine matches interactive remote-control transport lines
+// (explicitly excluding periodic signaling key-bundle polls).
+func isClientActivityLine(line string) bool {
+	return strings.Contains(line, "TransportMultiplexer upgraded to authenticated WebRTC DataChannel")
+}
+
 func isDisconnectLine(line string) bool {
 	return strings.Contains(line, "WebChannel OnClose callback triggered") ||
 		strings.Contains(line, "WebChannel error callback triggered") ||
@@ -666,36 +722,48 @@ func isAuthFailure(unit UnitInfo, text string) bool {
 }
 
 type Watchdog struct {
-	cfg     config.RemoteControlWatchdogConfig
-	backend SystemdBackend
-	probe   EnvProbe
-	audit   AuditFunc
+	cfg      config.RemoteControlWatchdogConfig
+	backend  SystemdBackend
+	probe    EnvProbe
+	activity ActivityProbe
+	audit    AuditFunc
 
 	postRestartWait time.Duration
 
-	opMu sync.Mutex // serializes EvaluateOnce, ProbeNow, RestartNow
+	wakeMu      sync.Mutex
+	wakeDone    chan struct{}
+	lastWakeErr error
+
+	opMu sync.Mutex // serializes EvaluateOnce, ProbeNow, RestartNow, WakeNow, StandbyNow
 
 	// Protected by opMu:
-	hasOffset           bool
-	prevOffset          time.Duration
-	hasFP               bool
-	prevFP              string
-	pendingRecovery     bool
-	recoveryTriggeredAt time.Time
-	recoveryReason      string
-	lastRestartAt       time.Time
-	lastRestartReason   string
-	consecRestarts      int
-	autoRestarts        int
-	manualRestarts      int
-	wakeEvents          int
-	netChanges          int
+	hasOffset            bool
+	prevOffset           time.Duration
+	hasFP                bool
+	prevFP               string
+	pendingRecovery      bool
+	recoveryTriggeredAt  time.Time
+	recoveryReason       string
+	lastRestartAt        time.Time
+	lastRestartReason    string
+	consecRestarts       int
+	autoRestarts         int
+	manualRestarts       int
+	wakeEvents           int
+	netChanges           int
 	internetReachable    *bool
 	authBlocked          bool
 	authBlockedError     string
 	authBlockedAt        time.Time
 	authBlockedDesktopFP string
 	authRetryCount       int
+
+	standby            bool
+	lastWakeAt         time.Time
+	lastUserActivityAt time.Time
+	lastIdleStopAt     time.Time
+	idleVetoReason     string
+	idleStops          int
 
 	mu     sync.RWMutex
 	status Status
@@ -738,13 +806,35 @@ func NewWithDeps(cfg config.RemoteControlWatchdogConfig, backend SystemdBackend,
 		probe:           probe,
 		audit:           audit,
 		postRestartWait: 1500 * time.Millisecond,
+		standby:         norm.StartInStandby,
 		status: Status{
-			Enabled:         norm.IsEnabled(),
-			UnitName:        norm.UnitName,
-			Health:          "unknown",
-			ConnectionState: "unknown",
+			Enabled:          norm.IsEnabled(),
+			UnitName:         norm.UnitName,
+			Health:           "unknown",
+			Standby:          norm.StartInStandby,
+			ConnectionState:  "unknown",
+			IdleStopEnabled:  norm.IdleStopEnabled(),
+			IdleStopAfterSec: int(norm.IdleStopDuration().Seconds()),
 		},
 	}
+}
+
+func (w *Watchdog) SetActivityProbe(p ActivityProbe) {
+	w.opMu.Lock()
+	w.activity = p
+	w.opMu.Unlock()
+}
+
+// RecordActivity records an explicit user/task activity timestamp to reset the idle-stop timer.
+func (w *Watchdog) RecordActivity(ts time.Time) {
+	w.opMu.Lock()
+	if ts.IsZero() {
+		ts = w.probe.Now()
+	}
+	if ts.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = ts
+	}
+	w.opMu.Unlock()
 }
 
 func (w *Watchdog) SetAgyBin(bin string) {
@@ -867,6 +957,103 @@ func (w *Watchdog) recoverUnitLocked(ctx context.Context, unit UnitInfo, preferR
 	return refreshed, method, "", nil
 }
 
+func (w *Watchdog) startUnitLocked(ctx context.Context, unit UnitInfo, preferRCStart bool) (UnitInfo, string, string, error) {
+	if preferRCStart || unit.ExecMainStatus == 3 {
+		cmdOut, err := w.backend.StartRemoteControl(ctx)
+		waitWithContext(ctx, w.postRestartWait)
+		if ref, sErr := w.backend.ShowUnit(ctx, w.cfg.UnitName); sErr == nil {
+			unit = ref
+		}
+		return unit, "agy_remote_control_start", cmdOut, err
+	}
+
+	method := "systemctl_start"
+	startErr := w.backend.StartUnit(ctx, w.cfg.UnitName)
+	waitWithContext(ctx, w.postRestartWait)
+	refreshed := unit
+	if ref, sErr := w.backend.ShowUnit(ctx, w.cfg.UnitName); sErr == nil {
+		refreshed = ref
+	}
+	if startErr != nil || refreshed.ActiveState != "active" || refreshed.ExecMainStatus == 3 {
+		method = "systemctl_start_then_agy_rc_start"
+		cmdOut, rcErr := w.backend.StartRemoteControl(ctx)
+		waitWithContext(ctx, w.postRestartWait)
+		if ref, sErr := w.backend.ShowUnit(ctx, w.cfg.UnitName); sErr == nil {
+			refreshed = ref
+		}
+		if rcErr != nil {
+			if startErr != nil {
+				return refreshed, method, cmdOut, fmt.Errorf("%v; fallback %w", startErr, rcErr)
+			}
+			return refreshed, method, cmdOut, rcErr
+		}
+		return refreshed, method, cmdOut, nil
+	}
+	return refreshed, method, "", nil
+}
+
+// evaluateIdleVetoLocked evaluates all 4 non-idle veto signals and updates
+// w.lastUserActivityAt and w.idleVetoReason. Returns ("", true) only when all
+// 4 signals are idle and idle_stop_after has elapsed.
+func (w *Watchdog) evaluateIdleVetoLocked(ctx context.Context, now time.Time, logHealth LogHealth) (veto string, shouldStop bool) {
+	idleThreshold := w.cfg.IdleStopDuration()
+	if idleThreshold <= 0 {
+		w.idleVetoReason = ""
+		return "", false
+	}
+
+	// Seed baseline when first observing an active unit so startup never kills immediately.
+	if w.lastUserActivityAt.IsZero() {
+		w.lastUserActivityAt = now
+	}
+	if w.lastWakeAt.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = w.lastWakeAt
+	}
+	if logHealth.LastClientActivityAt.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = logHealth.LastClientActivityAt
+	}
+
+	var snap ActivitySnapshot
+	if w.activity != nil {
+		snap = w.activity.ProbeActivity(ctx, now)
+	}
+	if snap.LastUserActivity.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = snap.LastUserActivity
+	}
+
+	// Signal 1: active ACP/--print workers (never stop mid-turn)
+	if snap.ActiveWorkers > 0 {
+		w.lastUserActivityAt = now
+		w.idleVetoReason = "active_workers"
+		return w.idleVetoReason, false
+	}
+	// Signal 2: queued / running / awaiting_approval tasks
+	if snap.ActiveTasks > 0 {
+		w.lastUserActivityAt = now
+		w.idleVetoReason = "active_tasks"
+		return w.idleVetoReason, false
+	}
+	// Signal 4: scheduled/cron jobs due within lead window
+	if snap.ScheduledDueSoon {
+		reason := strings.TrimSpace(snap.ScheduledReason)
+		if reason == "" {
+			reason = "scheduled_due_soon"
+		}
+		w.idleVetoReason = reason
+		return w.idleVetoReason, false
+	}
+
+	// Signal 3: recent user/task/transcript/DB/wake/client activity
+	idleFor := now.Sub(w.lastUserActivityAt)
+	if idleFor < idleThreshold {
+		w.idleVetoReason = ""
+		return "", false
+	}
+
+	w.idleVetoReason = ""
+	return "", true
+}
+
 func (w *Watchdog) ProbeNow(ctx context.Context) Status {
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
@@ -880,14 +1067,24 @@ func (w *Watchdog) ProbeNow(ctx context.Context) Status {
 		st := w.buildStatus(now, unit, LogHealth{State: "unknown"}, false, "not_installed")
 		return w.storeStatus(st)
 	}
-	if unit.UnitFileState == "disabled" && unit.ActiveState == "inactive" {
+	if unit.UnitFileState == "disabled" && unit.ActiveState == "inactive" && !w.standby && !w.cfg.IdleStopEnabled() {
 		st := w.buildStatus(now, unit, LogHealth{State: "unknown"}, false, "disabled")
 		return w.storeStatus(st)
+	}
+	if w.standby && unit.ActiveState == "active" {
+		w.standby = false
+		w.lastWakeAt = now
+		if now.After(w.lastUserActivityAt) {
+			w.lastUserActivityAt = now
+		}
 	}
 	logHealth := w.readUnitLogOrJournalLocked(ctx, unit, now)
 	if unit.ActiveState == "active" && !logHealth.AuthLost {
 		w.authBlocked = false
 		w.authBlockedError = ""
+	}
+	if unit.ActiveState == "active" && !w.standby && w.cfg.IdleStopEnabled() {
+		_, _ = w.evaluateIdleVetoLocked(ctx, now, logHealth)
 	}
 	if w.authBlocked && logHealth.LastError == "" {
 		logHealth.LastError = w.authBlockedError
@@ -911,8 +1108,25 @@ func (w *Watchdog) EvaluateOnce(ctx context.Context) Status {
 		st := w.buildStatus(now, unit, LogHealth{State: "unknown"}, false, "not_installed")
 		return w.storeStatus(st)
 	}
-	if unit.UnitFileState == "disabled" && unit.ActiveState == "inactive" {
+	if unit.UnitFileState == "disabled" && unit.ActiveState == "inactive" && !w.standby && !w.cfg.IdleStopEnabled() {
 		st := w.buildStatus(now, unit, LogHealth{State: "unknown"}, false, "disabled")
+		return w.storeStatus(st)
+	}
+
+	// If externally started while in standby, exit standby cleanly and reset idle clock.
+	if w.standby && unit.ActiveState == "active" {
+		w.standby = false
+		w.lastWakeAt = now
+		w.lastUserActivityAt = now
+		w.idleVetoReason = ""
+	}
+
+	// While deliberately in standby and stopped, suppress all auto-restart logic.
+	if w.standby && unit.ActiveState != "active" && unit.ActiveState != "activating" {
+		w.pendingRecovery = false
+		w.recoveryReason = ""
+		w.idleVetoReason = ""
+		st := w.buildStatus(now, unit, LogHealth{State: "standby"}, true, "standby")
 		return w.storeStatus(st)
 	}
 
@@ -954,6 +1168,43 @@ func (w *Watchdog) EvaluateOnce(ctx context.Context) Status {
 	if unit.ActiveState == "active" && !logHealth.AuthLost && logHealth.State == "connected" &&
 		(w.lastRestartAt.IsZero() || now.Sub(w.lastRestartAt) >= 2*time.Minute) {
 		w.consecRestarts = 0
+	}
+
+	// Idle-stop check (only when idle_stop_after is configured and unit is active).
+	if w.cfg.IdleStopEnabled() && unit.ActiveState == "active" {
+		if _, shouldStop := w.evaluateIdleVetoLocked(ctx, now, logHealth); shouldStop {
+			if stopErr := w.backend.StopUnit(ctx, w.cfg.UnitName); stopErr != nil {
+				if w.audit != nil {
+					w.audit("watchdog", "remote_control.idle_stop_failed", w.cfg.UnitName, map[string]any{
+						"error": stopErr.Error(),
+					})
+				}
+			} else {
+				w.standby = true
+				w.lastIdleStopAt = now
+				w.idleStops++
+				w.pendingRecovery = false
+				w.recoveryReason = ""
+				w.authBlocked = false
+				w.authBlockedError = ""
+				if ref, sErr := w.backend.ShowUnit(ctx, w.cfg.UnitName); sErr == nil {
+					unit = ref
+				} else {
+					unit.ActiveState = "inactive"
+					unit.SubState = "dead"
+					unit.MainPID = 0
+				}
+				if w.audit != nil {
+					w.audit("watchdog", "remote_control.idle_stop", w.cfg.UnitName, map[string]any{
+						"idle_for_sec":        int(now.Sub(w.lastUserActivityAt).Seconds()),
+						"idle_stop_after_sec": int(w.cfg.IdleStopDuration().Seconds()),
+						"idle_stops":          w.idleStops,
+					})
+				}
+				st := w.buildStatus(now, unit, LogHealth{State: "standby"}, true, "standby")
+				return w.storeStatus(st)
+			}
+		}
 	}
 
 	if w.authBlocked {
@@ -1129,6 +1380,11 @@ func (w *Watchdog) RestartNow(ctx context.Context, actor, reason string) (Status
 	}
 
 	logHealthBefore := w.readUnitLogOrJournalLocked(ctx, unit, now)
+	w.standby = false
+	w.lastWakeAt = now
+	if now.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = now
+	}
 	w.authBlocked = false
 	w.authBlockedError = ""
 
@@ -1195,7 +1451,215 @@ func (w *Watchdog) RestartNow(ctx context.Context, actor, reason string) (Status
 	return w.storeStatus(st), nil
 }
 
+// WakeNow idempotently wakes the remote-control daemon out of standby (or
+// refreshes the idle timer if already active). Concurrent calls coalesce onto
+// the in-flight wake so only one systemd start runs at a time.
+func (w *Watchdog) WakeNow(ctx context.Context, actor, reason string) (WakeResult, error) {
+	w.wakeMu.Lock()
+	if w.wakeDone != nil {
+		ch := w.wakeDone
+		w.wakeMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return WakeResult{}, ctx.Err()
+		}
+		w.wakeMu.Lock()
+		wakeErr := w.lastWakeErr
+		w.wakeMu.Unlock()
+		return WakeResult{
+			Action: "coalesced",
+			Status: w.Snapshot(),
+		}, wakeErr
+	}
+	ch := make(chan struct{})
+	w.wakeDone = ch
+	w.lastWakeErr = nil
+	w.wakeMu.Unlock()
+
+	var result WakeResult
+	var retErr error
+	defer func() {
+		w.wakeMu.Lock()
+		w.lastWakeErr = retErr
+		w.wakeDone = nil
+		close(ch)
+		w.wakeMu.Unlock()
+	}()
+
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
+	now := w.probe.Now()
+	unit, err := w.backend.ShowUnit(ctx, w.cfg.UnitName)
+	if err != nil {
+		retErr = err
+		return WakeResult{Action: "error", Status: w.Snapshot()}, retErr
+	}
+	if unit.LoadState == "not-found" || unit.LoadState == "" {
+		st := w.storeStatus(w.buildStatus(now, unit, LogHealth{State: "unknown"}, false, "not_installed"))
+		retErr = ErrNotInstalled
+		return WakeResult{Action: "error", Status: st}, retErr
+	}
+
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		cleanReason = "wake"
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "local"
+	}
+
+	logHealthBefore := w.readUnitLogOrJournalLocked(ctx, unit, now)
+	w.standby = false
+	w.lastWakeAt = now
+	if now.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = now
+	}
+	w.idleVetoReason = ""
+
+	// Already active and authenticated: idempotent no-op with refreshed idle timer.
+	if unit.ActiveState == "active" && !logHealthBefore.AuthLost {
+		w.authBlocked = false
+		w.authBlockedError = ""
+		health := w.computeHealth(now, unit, logHealthBefore)
+		st := w.storeStatus(w.buildStatus(now, unit, logHealthBefore, true, health))
+		result = WakeResult{Action: "already_running", Status: st}
+		return result, nil
+	}
+
+	w.authBlocked = false
+	w.authBlockedError = ""
+	startedUnit, method, cmdOut, startErr := w.startUnitLocked(ctx, unit, logHealthBefore.AuthLost || unit.ExecMainStatus == 3)
+	unit = startedUnit
+	w.wakeEvents++
+
+	checkNow := w.probe.Now()
+	if checkNow.After(w.lastUserActivityAt) {
+		w.lastUserActivityAt = checkNow
+	}
+	logHealth := w.readUnitLogOrJournalLocked(ctx, unit, checkNow)
+
+	if startErr != nil || unit.ActiveState != "active" || logHealth.AuthLost {
+		errMsg := logHealth.LastError
+		if errMsg == "" {
+			errMsg = cmdOut
+		}
+		if errMsg == "" && startErr != nil {
+			errMsg = startErr.Error()
+		}
+		logHealth.LastError = errMsg
+		if isAuthFailure(unit, cmdOut+" "+errMsg) {
+			w.authBlocked = true
+			w.authBlockedError = errMsg
+			w.authBlockedAt = checkNow
+			w.authBlockedDesktopFP = w.probeDesktopFP(ctx)
+		}
+		if w.audit != nil {
+			w.audit(actor, "remote_control.wake_failed", w.cfg.UnitName, map[string]any{
+				"reason":       cleanReason,
+				"method":       method,
+				"active_state": unit.ActiveState,
+				"error":        errMsg,
+			})
+		}
+		health := w.computeHealth(checkNow, unit, logHealth)
+		st := w.storeStatus(w.buildStatus(checkNow, unit, logHealth, true, health))
+		if startErr != nil {
+			retErr = startErr
+		} else if unit.ActiveState != "active" {
+			retErr = fmt.Errorf("remote-control daemon %s after %s (exit=%d)", unit.ActiveState, method, unit.ExecMainStatus)
+		} else {
+			retErr = fmt.Errorf("remote-control auth required after %s", method)
+		}
+		return WakeResult{Action: "started", Status: st}, retErr
+	}
+
+	w.pendingRecovery = false
+	w.recoveryReason = ""
+	w.authBlocked = false
+	w.authBlockedError = ""
+	w.authBlockedAt = time.Time{}
+	w.authRetryCount = 0
+	if w.audit != nil {
+		w.audit(actor, "remote_control.wake", w.cfg.UnitName, map[string]any{
+			"reason": cleanReason,
+			"method": method,
+		})
+	}
+	health := w.computeHealth(checkNow, unit, logHealth)
+	st := w.storeStatus(w.buildStatus(checkNow, unit, logHealth, true, health))
+	result = WakeResult{Action: "started", Status: st}
+	return result, nil
+}
+
+// StandbyNow transitions the remote-control daemon into standby, refusing if
+// active workers or tasks are currently running so a turn is never interrupted.
+func (w *Watchdog) StandbyNow(ctx context.Context, actor, reason string) (Status, error) {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+
+	now := w.probe.Now()
+	unit, err := w.backend.ShowUnit(ctx, w.cfg.UnitName)
+	if err != nil {
+		return w.Snapshot(), err
+	}
+	if unit.LoadState == "not-found" || unit.LoadState == "" {
+		st := w.storeStatus(w.buildStatus(now, unit, LogHealth{State: "unknown"}, false, "not_installed"))
+		return st, ErrNotInstalled
+	}
+
+	if w.activity != nil {
+		snap := w.activity.ProbeActivity(ctx, now)
+		if snap.ActiveWorkers > 0 {
+			w.idleVetoReason = "active_workers"
+			return w.Snapshot(), fmt.Errorf("%w: %d active worker(s)", ErrBusy, snap.ActiveWorkers)
+		}
+		if snap.ActiveTasks > 0 {
+			w.idleVetoReason = "active_tasks"
+			return w.Snapshot(), fmt.Errorf("%w: %d active task(s)", ErrBusy, snap.ActiveTasks)
+		}
+	}
+
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		cleanReason = "manual_standby"
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "local"
+	}
+
+	if unit.ActiveState == "active" || unit.ActiveState == "activating" {
+		if err := w.backend.StopUnit(ctx, w.cfg.UnitName); err != nil {
+			return w.Snapshot(), err
+		}
+		if ref, sErr := w.backend.ShowUnit(ctx, w.cfg.UnitName); sErr == nil {
+			unit = ref
+		} else {
+			unit.ActiveState = "inactive"
+			unit.SubState = "dead"
+			unit.MainPID = 0
+		}
+	}
+
+	w.standby = true
+	w.lastIdleStopAt = now
+	w.pendingRecovery = false
+	w.recoveryReason = ""
+	w.idleVetoReason = ""
+	if w.audit != nil {
+		w.audit(actor, "remote_control.standby", w.cfg.UnitName, map[string]any{
+			"reason": cleanReason,
+		})
+	}
+	st := w.buildStatus(now, unit, LogHealth{State: "standby"}, true, "standby")
+	return w.storeStatus(st), nil
+}
+
 func (w *Watchdog) computeHealth(now time.Time, unit UnitInfo, logHealth LogHealth) string {
+	if w.standby && unit.ActiveState != "active" && unit.ActiveState != "activating" {
+		return "standby"
+	}
 	if w.authBlocked {
 		return "auth_required"
 	}
@@ -1223,11 +1687,13 @@ func (w *Watchdog) buildStatus(now time.Time, unit UnitInfo, logHealth LogHealth
 	if connState == "" {
 		connState = "unknown"
 	}
+	idleDur := w.cfg.IdleStopDuration()
 	st := Status{
 		Enabled:           w.cfg.IsEnabled(),
 		Managed:           managed,
 		UnitName:          w.cfg.UnitName,
 		Health:            health,
+		Standby:           w.standby,
 		Unit:              unit,
 		ConnectionState:   connState,
 		LastError:         logHealth.LastError,
@@ -1238,6 +1704,10 @@ func (w *Watchdog) buildStatus(now time.Time, unit UnitInfo, logHealth LogHealth
 		ManualRestarts:    w.manualRestarts,
 		WakeEvents:        w.wakeEvents,
 		NetworkChanges:    w.netChanges,
+		IdleStopEnabled:   idleDur > 0,
+		IdleStopAfterSec:  int(idleDur.Seconds()),
+		IdleVetoReason:    w.idleVetoReason,
+		IdleStops:         w.idleStops,
 	}
 	if w.internetReachable != nil {
 		v := *w.internetReachable
@@ -1251,6 +1721,26 @@ func (w *Watchdog) buildStatus(now time.Time, unit UnitInfo, logHealth LogHealth
 	}
 	if !logHealth.LastActivityAt.IsZero() {
 		st.LastActivityAt = logHealth.LastActivityAt.UTC().Format(time.RFC3339)
+	}
+	if !w.lastUserActivityAt.IsZero() {
+		st.LastUserActivityAt = w.lastUserActivityAt.UTC().Format(time.RFC3339)
+		if idleDur > 0 && unit.ActiveState == "active" && !w.standby {
+			idleFor := now.Sub(w.lastUserActivityAt)
+			if idleFor < 0 {
+				idleFor = 0
+			}
+			st.IdleForSec = int(idleFor.Seconds())
+			if w.idleVetoReason == "" {
+				eta := w.lastUserActivityAt.Add(idleDur)
+				st.IdleStopETA = eta.UTC().Format(time.RFC3339)
+			}
+		}
+	}
+	if !w.lastWakeAt.IsZero() {
+		st.LastWakeAt = w.lastWakeAt.UTC().Format(time.RFC3339)
+	}
+	if !w.lastIdleStopAt.IsZero() {
+		st.LastIdleStopAt = w.lastIdleStopAt.UTC().Format(time.RFC3339)
 	}
 	if !w.lastRestartAt.IsZero() {
 		st.LastRestartAt = w.lastRestartAt.UTC().Format(time.RFC3339)

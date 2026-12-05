@@ -39,28 +39,28 @@ type Store struct {
 }
 
 type Task struct {
-	TaskID          string          `json:"task_id"`
-	IdempotencyKey  string          `json:"idempotency_key,omitempty"`
-	TraceID         string          `json:"trace_id"`
-	HopChain        []string        `json:"hop_chain"`
-	MaxHops         int             `json:"max_hops"`
-	OriginNode      string          `json:"origin_node,omitempty"`
-	OwnerPrincipal  string          `json:"owner_principal,omitempty"`
-	SenderNode      string          `json:"sender_node"`
-	RecipientNode   string          `json:"recipient_node"`
-	Capability      string          `json:"capability"`
-	Description     string          `json:"description"`
-	Context         json.RawMessage `json:"context,omitempty"`
-	Constraints     json.RawMessage `json:"constraints,omitempty"`
-	Priority        int             `json:"priority"`
-	Status          string          `json:"status"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	ErrorText       string          `json:"error_text,omitempty"`
-	ReplyTo         json.RawMessage `json:"reply_to,omitempty"`
-	WorkerPID       int             `json:"worker_pid,omitempty"`
-	ConversationID  string          `json:"conversation_id,omitempty"`
-	CreatedAt       string          `json:"created_at"`
-	UpdatedAt       string          `json:"updated_at"`
+	TaskID         string          `json:"task_id"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
+	TraceID        string          `json:"trace_id"`
+	HopChain       []string        `json:"hop_chain"`
+	MaxHops        int             `json:"max_hops"`
+	OriginNode     string          `json:"origin_node,omitempty"`
+	OwnerPrincipal string          `json:"owner_principal,omitempty"`
+	SenderNode     string          `json:"sender_node"`
+	RecipientNode  string          `json:"recipient_node"`
+	Capability     string          `json:"capability"`
+	Description    string          `json:"description"`
+	Context        json.RawMessage `json:"context,omitempty"`
+	Constraints    json.RawMessage `json:"constraints,omitempty"`
+	Priority       int             `json:"priority"`
+	Status         string          `json:"status"`
+	Result         json.RawMessage `json:"result,omitempty"`
+	ErrorText      string          `json:"error_text,omitempty"`
+	ReplyTo        json.RawMessage `json:"reply_to,omitempty"`
+	WorkerPID      int             `json:"worker_pid,omitempty"`
+	ConversationID string          `json:"conversation_id,omitempty"`
+	CreatedAt      string          `json:"created_at"`
+	UpdatedAt      string          `json:"updated_at"`
 }
 
 type TaskEvent struct {
@@ -583,6 +583,30 @@ func (s *Store) ListTasks(status string, limit int) ([]*Task, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// TaskActivitySummary returns the number of active/pending tasks
+// (queued, pending, running, awaiting_approval) and the latest task update timestamp.
+func (s *Store) TaskActivitySummary() (int, time.Time, error) {
+	var activeCount int
+	var latestStr string
+	err := s.db.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN status IN ('queued', 'pending', 'running', 'awaiting_approval') THEN 1 ELSE 0 END), 0),
+			COALESCE(MAX(updated_at), '')
+		FROM tasks
+	`).Scan(&activeCount, &latestStr)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	if latestStr == "" {
+		return activeCount, time.Time{}, nil
+	}
+	ts, err := time.Parse(time.RFC3339Nano, latestStr)
+	if err != nil {
+		ts, _ = time.Parse(time.RFC3339, latestStr)
+	}
+	return activeCount, ts, nil
 }
 
 func (s *Store) UpdateTaskStatus(taskID, status, errText string) error {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestInitCAAndIssueNodeCertSANs(t *testing.T) {
@@ -219,6 +220,52 @@ remote_control_watchdog:
 		}
 		if _, err := Load(tmp); err == nil {
 			t.Fatalf("expected Load to reject invalid unit_name %q", badUnit)
+		}
+	}
+
+	// Default idle-stop must be disabled so existing nodes stay unchanged.
+	if rc.IdleStopEnabled() || rc.IdleStopDuration() != 0 || rc.StartInStandby {
+		t.Fatalf("expected idle-stop disabled by default, got %+v", rc)
+	}
+	if rc.ScheduleLeadDuration() != 5*time.Minute {
+		t.Fatalf("expected default schedule_lead=5m, got %v", rc.ScheduleLeadDuration())
+	}
+
+	yamlIdle := `node_id: node-a
+remote_control_watchdog:
+  idle_stop_after: 60m
+  start_in_standby: true
+  schedule_lead: 10m
+  activity_watch_paths:
+    - /tmp/watch-a
+    - /tmp/watch-a
+  idle_guard_command: "exit 0"
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlIdle), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleIdle, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load idle-stop config: %v", err)
+	}
+	idleRC := bundleIdle.Node.RemoteControlWatchdog
+	if !idleRC.IdleStopEnabled() || idleRC.IdleStopDuration() != 60*time.Minute || !idleRC.StartInStandby {
+		t.Fatalf("unexpected idle-stop config: %+v", idleRC)
+	}
+	if idleRC.ScheduleLeadDuration() != 10*time.Minute || len(idleRC.ActivityWatchPaths) != 1 || idleRC.IdleGuardCommand != "exit 0" {
+		t.Fatalf("unexpected schedule/watch/guard config: %+v", idleRC)
+	}
+
+	for _, badYAML := range []string{
+		"node_id: node-a\nremote_control_watchdog:\n  idle_stop_after: not-a-duration\n",
+		"node_id: node-a\nremote_control_watchdog:\n  idle_stop_after: -5m\n",
+		"node_id: node-a\nremote_control_watchdog:\n  schedule_lead: -1m\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(badYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(tmp); err == nil {
+			t.Fatalf("expected Load to reject invalid watchdog duration YAML:\n%s", badYAML)
 		}
 	}
 }
