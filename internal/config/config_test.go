@@ -270,6 +270,66 @@ remote_control_watchdog:
 	}
 }
 
+func TestMemoryConfigDefaultsAndValidation(t *testing.T) {
+	// Zero-config node.yaml should enable memory with sensible defaults under state_db dir.
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	yamlMinimal := "node_id: node-a\nstate_db: " + filepath.Join(dataDir, "state.db") + "\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlMinimal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load minimal memory defaults: %v", err)
+	}
+	m := b.Node.Memory
+	if !m.IsEnabled() {
+		t.Fatalf("expected memory enabled by default")
+	}
+	if m.DBPath != filepath.Join(dataDir, "memory.db") ||
+		m.ExportDir != filepath.Join(dataDir, "memory-view") ||
+		m.BackupDir != filepath.Join(dataDir, "backups", "memory") {
+		t.Fatalf("unexpected default memory paths: %+v", m)
+	}
+	if m.ExportDebounceDuration() != 2*time.Second ||
+		m.SyncIntervalDuration() != 5*time.Minute ||
+		m.BackupIntervalDuration() != 24*time.Hour ||
+		m.BackupKeep != 14 ||
+		m.GitBackup.Enabled ||
+		m.GitBackup.Branch != "main" ||
+		m.GitBackup.IntervalDuration() != time.Hour {
+		t.Fatalf("unexpected default memory intervals/git config: %+v", m)
+	}
+
+	// Explicit enabled: false disables memory cleanly.
+	yamlDisabled := "node_id: node-a\nmemory:\n  enabled: false\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlDisabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load disabled memory: %v", err)
+	}
+	if b2.Node.Memory.IsEnabled() {
+		t.Fatalf("expected memory.enabled=false to disable memory")
+	}
+
+	// Invalid durations must fail Load.
+	for _, bad := range []string{
+		"node_id: node-a\nmemory:\n  export_debounce: bogus\n",
+		"node_id: node-a\nmemory:\n  sync_interval: -1m\n",
+		"node_id: node-a\nmemory:\n  backup_interval: 0s\n",
+		"node_id: node-a\nmemory:\n  git_backup:\n    interval: -5s\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(tmp); err == nil {
+			t.Fatalf("expected Load to reject invalid memory config:\n%s", bad)
+		}
+	}
+}
+
 func TestPeerURLsValidationAndPeerSecurityConfig(t *testing.T) {
 	// EffectiveURLs merges legacy primary/fallback + urls[] in priority order and deduplicates
 	p := PeerDef{

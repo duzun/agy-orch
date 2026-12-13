@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"agy-orch/internal/config"
+	"agy-orch/internal/memory"
 	"agy-orch/internal/peer"
 	"agy-orch/internal/policy"
 	"agy-orch/internal/profiler"
@@ -42,6 +43,7 @@ type Server struct {
 	workers       *worker.Manager
 	peerClient    *peer.Client
 	rc            *remotecontrol.Watchdog
+	mem           *memory.Manager
 	peerListeners *PeerListenerManager
 	startedAt     time.Time
 	rootMux       *http.ServeMux
@@ -191,6 +193,15 @@ func (s *Server) routes() {
 	s.localMux.HandleFunc("POST /v1/remote-control/standby", s.handleRemoteControlStandby)
 	s.localMux.HandleFunc("GET /v1/peers/{id}/remote-control", s.handlePeerRemoteControlStatus)
 	s.localMux.HandleFunc("POST /v1/peers/{id}/remote-control/restart", s.handlePeerRemoteControlRestart)
+	// Local Shared Memory API (Bearer-protected, loopback-only)
+	s.localMux.HandleFunc("GET /api/memory/search", s.handleMemorySearch)
+	s.localMux.HandleFunc("GET /api/memory/summary", s.handleMemorySummary)
+	s.localMux.HandleFunc("GET /api/memory/status", s.handleMemoryStatus)
+	s.localMux.HandleFunc("POST /api/memory/sync", s.handleMemorySyncTrigger)
+	s.localMux.HandleFunc("POST /api/memory/put", s.handleMemoryPut)
+	s.localMux.HandleFunc("POST /api/memory/relate", s.handleMemoryRelate)
+	s.localMux.HandleFunc("POST /api/memory/delete", s.handleMemoryDelete)
+	s.localMux.HandleFunc("DELETE /api/memory/{id}", s.handleMemoryDelete)
 
 	// Local loopback root mux: serve embedded static UI at /ui and /ui/ (local-only, never on peerMux),
 	// while keeping all /v1/* API routes strictly behind Bearer authMiddleware.
@@ -209,6 +220,7 @@ func (s *Server) routes() {
 	s.peerMux.HandleFunc("GET /v1/events", s.handleEvents)
 	s.peerMux.HandleFunc("GET /v1/remote-control", s.handleRemoteControlStatus)
 	s.peerMux.HandleFunc("POST /v1/remote-control/restart", s.handleRemoteControlRestart)
+	s.peerMux.HandleFunc("POST /v1/memory/sync", s.handlePeerMemorySync)
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
@@ -1520,10 +1532,16 @@ func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				entry["status"] = "unreachable"
 				entry["error"] = err.Error()
+				if s.mem != nil {
+					s.mem.NotifyPeerOffline(p.NodeID)
+				}
 			} else {
 				entry["status"] = "online"
 				entry["active_url"] = usedURL
 				entry["health"] = health
+				if s.mem != nil {
+					s.mem.NotifyPeerOnline(p.NodeID)
+				}
 				_ = s.store.UpsertPeer(state.Peer{
 					NodeID:      p.NodeID,
 					PrimaryURL:  primaryURL,

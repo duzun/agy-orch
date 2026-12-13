@@ -19,6 +19,7 @@ import (
 
 	"agy-orch/internal/config"
 	"agy-orch/internal/mcp"
+	"agy-orch/internal/memory"
 	"agy-orch/internal/peer"
 	"agy-orch/internal/policy"
 	"agy-orch/internal/registry"
@@ -66,8 +67,9 @@ Subcommands:
   mcp     Start the stdio MCP server forwarding to local orchd
   ctl     Local control & emergency kill-switch CLI:
             health | capabilities | sessions | profile | peers | peer-capabilities |
-            rc-status | rc-restart | rc-wake | rc-standby | tasks | status | submit |
-            approve | cancel | stop-all | audit | ca-init | cert-issue | cert-info`)
+            rc-status | rc-restart | rc-wake | rc-standby | memory-status | memory-sync |
+            tasks | status | submit | approve | cancel | stop-all | audit |
+            ca-init | cert-issue | cert-info`)
 }
 
 func runServe(args []string) error {
@@ -157,6 +159,30 @@ func runServe(args []string) error {
 	srv := server.New(bundle, store, pol, reg, mgr, pc)
 	srv.SetRemoteControl(rcWatchdog)
 
+	var memStore *memory.Store
+	var memMgr *memory.Manager
+	memCtx, memCancel := context.WithCancel(context.Background())
+	defer memCancel()
+	if bundle.Node.Memory.IsEnabled() {
+		ms, err := memory.Open(bundle.Node.Memory.DBPath, bundle.Node.NodeID)
+		if err != nil {
+			return fmt.Errorf("open memory store: %w", err)
+		}
+		memStore = ms
+		defer memStore.Close()
+		var enabledPeers []string
+		for _, p := range bundle.Peers.Peers {
+			if p.Enabled && strings.TrimSpace(p.NodeID) != "" {
+				enabledPeers = append(enabledPeers, p.NodeID)
+			}
+		}
+		memMgr = memory.NewManager(memStore, bundle.Node.Memory, pc, enabledPeers, func(actor, action, target string, details any) {
+			_ = store.AppendAudit(actor, action, target, details)
+		})
+		srv.SetMemory(memMgr)
+		go memMgr.Start(memCtx)
+	}
+
 	rcCtx, rcCancel := context.WithCancel(context.Background())
 	defer rcCancel()
 	go rcWatchdog.Start(rcCtx)
@@ -208,7 +234,11 @@ func runServe(args []string) error {
 		log.Printf("shutting down orchd...")
 		peerCancel()
 		rcCancel()
+		memCancel()
 		_, _ = mgr.StopAll()
+		if memMgr != nil {
+			memMgr.Wait()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if peerMgr != nil {
@@ -245,7 +275,7 @@ func runCtl(args []string) error {
 		return err
 	}
 	if len(args) < 1 {
-		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|rc-wake|rc-standby|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
+		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|rc-wake|rc-standby|memory-status|memory-sync|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -405,6 +435,14 @@ func runCtl(args []string) error {
 			body["reason"] = strings.TrimSpace(*reason)
 		}
 		return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/remote-control/standby", body)
+	case "memory-status":
+		return ctlCall(baseURL, bundle.LocalToken, "GET", "/api/memory/status", nil)
+	case "memory-sync":
+		body := map[string]any{}
+		if len(rest) >= 1 && strings.TrimSpace(rest[0]) != "" {
+			body["peer_id"] = strings.TrimSpace(rest[0])
+		}
+		return ctlCall(baseURL, bundle.LocalToken, "POST", "/api/memory/sync", body)
 	case "tasks":
 		fs := flag.NewFlagSet("tasks", flag.ExitOnError)
 		status := fs.String("status", "", "filter by status")

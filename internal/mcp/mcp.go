@@ -117,7 +117,7 @@ func allTools() []toolDef {
 						"description": "Task context object. Supported keys for agy capabilities: workspace, prompt, conversation_id, project_id, mode, model, fallback_models",
 					},
 					"constraints": map[string]any{"type": "object"},
-					"priority":        map[string]any{"type": "integer"},
+					"priority":    map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -202,6 +202,66 @@ func allTools() []toolDef {
 					"reason":  map[string]any{"type": "string", "description": "Optional audit reason for restart"},
 				},
 			},
+		},
+		{
+			Name:        "orch_memory_search",
+			Description: "Search shared cross-node memory using FTS5 BM25 relevance and optional scope/entity/kind filters",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":  map[string]any{"type": "string", "description": "Search query (omit to list recent active memories)"},
+					"scope":  map[string]any{"type": "string", "description": "Optional scope filter (e.g. global, project:<name>, node:<name>)"},
+					"entity": map[string]any{"type": "string", "description": "Optional entity name or UUID filter"},
+					"kind":   map[string]any{"type": "string", "description": "Optional kind filter (fact, preference, decision, constraint)"},
+					"limit":  map[string]any{"type": "integer", "description": "Maximum results to return (default 20)"},
+				},
+			},
+		},
+		{
+			Name:        "orch_memory_put",
+			Description: "Store or update a memory item in shared cross-node memory (triggers debounced Markdown export and peer sync)",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"content", "kind"},
+				"properties": map[string]any{
+					"id":          map[string]any{"type": "string", "description": "Optional existing memory UUID to update"},
+					"content":     map[string]any{"type": "string", "description": "Memory content text"},
+					"kind":        map[string]any{"type": "string", "description": "Memory kind (fact, preference, decision, constraint)"},
+					"scope":       map[string]any{"type": "string", "description": "Optional scope (default global, e.g. project:<name>, node:<name>)"},
+					"entity":      map[string]any{"type": "string", "description": "Optional linked entity name or UUID (auto-created if new)"},
+					"entity_type": map[string]any{"type": "string", "description": "Optional entity type when creating an entity (e.g. service, host, project)"},
+					"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of tags"},
+				},
+			},
+		},
+		{
+			Name:        "orch_memory_relate",
+			Description: "Create or update a directed knowledge-graph relation between two entities in shared memory",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"from_entity", "relation_type", "to_entity"},
+				"properties": map[string]any{
+					"from_entity":   map[string]any{"type": "string", "description": "Source entity name or UUID"},
+					"relation_type": map[string]any{"type": "string", "description": "Relation type (e.g. runs_on, uses, depends_on, owns)"},
+					"to_entity":     map[string]any{"type": "string", "description": "Target entity name or UUID"},
+				},
+			},
+		},
+		{
+			Name:        "orch_memory_delete",
+			Description: "Delete (tombstone) a memory item by UUID in shared cross-node memory",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"id"},
+				"properties": map[string]any{
+					"id": map[string]any{"type": "string", "description": "Memory UUID to delete"},
+				},
+			},
+		},
+		{
+			Name:        "orch_memory_sync_status",
+			Description: "Inspect shared memory statistics and per-peer CRDT sync cursors",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}
 }
@@ -414,6 +474,47 @@ func (b *Bridge) dispatchTool(name string, args map[string]any) (int, []byte, er
 			return b.doHTTP("POST", "/v1/remote-control/restart", body)
 		}
 		return b.doHTTP("POST", "/v1/peers/"+url.PathEscape(nodeID)+"/remote-control/restart", body)
+	case "orch_memory_search":
+		q := url.Values{}
+		if v := strArg(args, "query"); v != "" {
+			q.Set("q", v)
+		}
+		if v := strArg(args, "scope"); v != "" {
+			q.Set("scope", v)
+		}
+		if v := strArg(args, "entity"); v != "" {
+			q.Set("entity", v)
+		}
+		if v := strArg(args, "kind"); v != "" {
+			q.Set("kind", v)
+		}
+		if lim := intArg(args, "limit"); lim > 0 {
+			q.Set("limit", strconv.Itoa(lim))
+		}
+		path := "/api/memory/search"
+		if enc := q.Encode(); enc != "" {
+			path += "?" + enc
+		}
+		return b.doHTTP("GET", path, nil)
+	case "orch_memory_put":
+		content := strArg(args, "content")
+		if content == "" {
+			return 400, nil, fmt.Errorf("content is required")
+		}
+		return b.doHTTP("POST", "/api/memory/put", args)
+	case "orch_memory_relate":
+		if strArg(args, "from_entity") == "" || strArg(args, "relation_type") == "" || strArg(args, "to_entity") == "" {
+			return 400, nil, fmt.Errorf("from_entity, relation_type, and to_entity are required")
+		}
+		return b.doHTTP("POST", "/api/memory/relate", args)
+	case "orch_memory_delete":
+		id := strArg(args, "id")
+		if id == "" {
+			return 400, nil, fmt.Errorf("id is required")
+		}
+		return b.doHTTP("POST", "/api/memory/delete", map[string]any{"id": id})
+	case "orch_memory_sync_status":
+		return b.doHTTP("GET", "/api/memory/status", nil)
 	default:
 		return 404, nil, fmt.Errorf("unknown tool: %s", name)
 	}

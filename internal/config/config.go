@@ -185,6 +185,163 @@ func (c RemoteControlWatchdogConfig) Normalized() (RemoteControlWatchdogConfig, 
 	return out, nil
 }
 
+// MemoryGitBackupConfig configures optional git commit/push history for exported memory Markdown.
+type MemoryGitBackupConfig struct {
+	Enabled  bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Remote   string `yaml:"remote,omitempty" json:"remote,omitempty"`
+	Branch   string `yaml:"branch,omitempty" json:"branch,omitempty"`
+	AutoPush bool   `yaml:"auto_push,omitempty" json:"auto_push,omitempty"`
+	Interval string `yaml:"interval,omitempty" json:"interval,omitempty"`
+}
+
+func (c MemoryGitBackupConfig) IntervalDuration() time.Duration {
+	raw := strings.TrimSpace(c.Interval)
+	if raw == "" {
+		return time.Hour
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return time.Hour
+	}
+	return d
+}
+
+// MemoryConfig configures the shared cross-node SQLite/CRDT memory subsystem.
+type MemoryConfig struct {
+	Enabled        *bool                 `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	DBPath         string                `yaml:"db_path,omitempty" json:"db_path,omitempty"`
+	ExportDir      string                `yaml:"export_dir,omitempty" json:"export_dir,omitempty"`
+	ExportDebounce string                `yaml:"export_debounce,omitempty" json:"export_debounce,omitempty"`
+	SyncInterval   string                `yaml:"sync_interval,omitempty" json:"sync_interval,omitempty"`
+	BackupDir      string                `yaml:"backup_dir,omitempty" json:"backup_dir,omitempty"`
+	BackupInterval string                `yaml:"backup_interval,omitempty" json:"backup_interval,omitempty"`
+	BackupKeep     int                   `yaml:"backup_keep,omitempty" json:"backup_keep,omitempty"`
+	GitBackup      MemoryGitBackupConfig `yaml:"git_backup,omitempty" json:"git_backup,omitempty"`
+}
+
+func DefaultMemoryConfig(dataDir string) MemoryConfig {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		dir = defaultHomeJoin(".local", "share", "orch")
+	}
+	return MemoryConfig{
+		Enabled:        boolPtr(true),
+		DBPath:         filepath.Join(dir, "memory.db"),
+		ExportDir:      filepath.Join(dir, "memory-view"),
+		ExportDebounce: "2s",
+		SyncInterval:   "5m",
+		BackupDir:      filepath.Join(dir, "backups", "memory"),
+		BackupInterval: "24h",
+		BackupKeep:     14,
+		GitBackup: MemoryGitBackupConfig{
+			Enabled:  false,
+			Remote:   "",
+			Branch:   "main",
+			AutoPush: false,
+			Interval: "1h",
+		},
+	}
+}
+
+func (c MemoryConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+func (c MemoryConfig) ExportDebounceDuration() time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(c.ExportDebounce))
+	if err != nil || d <= 0 {
+		return 2 * time.Second
+	}
+	return d
+}
+
+func (c MemoryConfig) SyncIntervalDuration() time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(c.SyncInterval))
+	if err != nil || d <= 0 {
+		return 5 * time.Minute
+	}
+	return d
+}
+
+func (c MemoryConfig) BackupIntervalDuration() time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(c.BackupInterval))
+	if err != nil || d <= 0 {
+		return 24 * time.Hour
+	}
+	return d
+}
+
+func (c MemoryConfig) Normalized(dataDir string) (MemoryConfig, error) {
+	def := DefaultMemoryConfig(dataDir)
+	out := c
+	if out.Enabled == nil {
+		out.Enabled = boolPtr(true)
+	}
+	if strings.TrimSpace(out.DBPath) == "" {
+		out.DBPath = def.DBPath
+	} else {
+		out.DBPath = ExpandPath(strings.TrimSpace(out.DBPath))
+	}
+	if strings.TrimSpace(out.ExportDir) == "" {
+		out.ExportDir = def.ExportDir
+	} else {
+		out.ExportDir = ExpandPath(strings.TrimSpace(out.ExportDir))
+	}
+	if strings.TrimSpace(out.BackupDir) == "" {
+		out.BackupDir = def.BackupDir
+	} else {
+		out.BackupDir = ExpandPath(strings.TrimSpace(out.BackupDir))
+	}
+	if strings.TrimSpace(out.ExportDebounce) == "" {
+		out.ExportDebounce = def.ExportDebounce
+	} else {
+		d, err := time.ParseDuration(strings.TrimSpace(out.ExportDebounce))
+		if err != nil || d <= 0 {
+			return out, fmt.Errorf("invalid memory.export_debounce %q", out.ExportDebounce)
+		}
+		out.ExportDebounce = strings.TrimSpace(out.ExportDebounce)
+	}
+	if strings.TrimSpace(out.SyncInterval) == "" {
+		out.SyncInterval = def.SyncInterval
+	} else {
+		d, err := time.ParseDuration(strings.TrimSpace(out.SyncInterval))
+		if err != nil || d <= 0 {
+			return out, fmt.Errorf("invalid memory.sync_interval %q", out.SyncInterval)
+		}
+		out.SyncInterval = strings.TrimSpace(out.SyncInterval)
+	}
+	if strings.TrimSpace(out.BackupInterval) == "" {
+		out.BackupInterval = def.BackupInterval
+	} else {
+		d, err := time.ParseDuration(strings.TrimSpace(out.BackupInterval))
+		if err != nil || d <= 0 {
+			return out, fmt.Errorf("invalid memory.backup_interval %q", out.BackupInterval)
+		}
+		out.BackupInterval = strings.TrimSpace(out.BackupInterval)
+	}
+	if out.BackupKeep <= 0 {
+		out.BackupKeep = def.BackupKeep
+	}
+	out.GitBackup.Remote = strings.TrimSpace(out.GitBackup.Remote)
+	out.GitBackup.Branch = strings.TrimSpace(out.GitBackup.Branch)
+	if out.GitBackup.Branch == "" {
+		out.GitBackup.Branch = "main"
+	}
+	if strings.TrimSpace(out.GitBackup.Interval) == "" {
+		out.GitBackup.Interval = "1h"
+	} else {
+		d, err := time.ParseDuration(strings.TrimSpace(out.GitBackup.Interval))
+		if err != nil || d <= 0 {
+			return out, fmt.Errorf("invalid memory.git_backup.interval %q", out.GitBackup.Interval)
+		}
+		out.GitBackup.Interval = strings.TrimSpace(out.GitBackup.Interval)
+	}
+	return out, nil
+}
+
 type PeerSecurityConfig struct {
 	MaxConcurrentConns  int      `yaml:"max_concurrent_conns,omitempty" json:"max_concurrent_conns,omitempty"`
 	MaxAuthFailsPerMin  int      `yaml:"max_auth_fails_per_min,omitempty" json:"max_auth_fails_per_min,omitempty"`
@@ -258,6 +415,7 @@ type NodeConfig struct {
 	ApprovalRequired         []string                    `yaml:"approval_required" json:"approval_required"`
 	CoordinatorConversations []string                    `yaml:"coordinator_conversations,omitempty" json:"coordinator_conversations,omitempty"`
 	RemoteControlWatchdog    RemoteControlWatchdogConfig `yaml:"remote_control_watchdog,omitempty" json:"remote_control_watchdog,omitempty"`
+	Memory                   MemoryConfig                `yaml:"memory,omitempty" json:"memory,omitempty"`
 }
 
 // IsCoordinatorConversation reports whether convID is explicitly opt-in allowlisted
@@ -521,6 +679,7 @@ func DefaultNodeConfig() NodeConfig {
 			"antigravity.delegate",
 		},
 		RemoteControlWatchdog: DefaultRemoteControlWatchdogConfig(),
+		Memory:                DefaultMemoryConfig(defaultHomeJoin(".local", "share", "orch")),
 	}
 }
 
@@ -625,6 +784,8 @@ func Load(configDir string) (*Bundle, error) {
 	secretsDir := filepath.Join(configDir, "secrets")
 
 	node := DefaultNodeConfig()
+	// Let omitted memory.* fields inherit filepath.Dir(node.StateDB) after node.yaml loads.
+	node.Memory = MemoryConfig{}
 	if err := readYAMLIfExists(filepath.Join(configDir, "node.yaml"), &node); err != nil {
 		return nil, fmt.Errorf("load node.yaml: %w", err)
 	}
@@ -668,6 +829,12 @@ func Load(configDir string) (*Bundle, error) {
 		return nil, fmt.Errorf("load node.yaml: %w", err)
 	}
 	node.PeerSecurity = peerSec
+	memDataDir := filepath.Dir(node.StateDB)
+	memCfg, err := node.Memory.Normalized(memDataDir)
+	if err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.Memory = memCfg
 	if len(node.CoordinatorConversations) > 0 {
 		seen := make(map[string]bool, len(node.CoordinatorConversations))
 		clean := make([]string, 0, len(node.CoordinatorConversations))

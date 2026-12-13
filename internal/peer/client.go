@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"agy-orch/internal/config"
+	"agy-orch/internal/memory"
 	"agy-orch/internal/state"
 )
 
@@ -632,6 +633,25 @@ func (c *Client) RemoteControlRestart(ctx context.Context, peerID, reason string
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, usedURL, err
+	}
+	return out, usedURL, nil
+}
+
+// SyncMemory performs a single bidirectional CRDT delta sync round-trip with a peer over mTLS.
+func (c *Client) SyncMemory(ctx context.Context, peerID string, req memory.SyncRequest) (memory.SyncResponse, string, error) {
+	status, data, usedURL, err := c.doWithFailover(ctx, peerID, "POST", "/v1/memory/sync", req, false)
+	if err != nil {
+		return memory.SyncResponse{}, usedURL, err
+	}
+	if status >= 400 {
+		return memory.SyncResponse{}, usedURL, &HTTPStatusError{
+			StatusCode: status,
+			Message:    fmt.Sprintf("peer memory sync HTTP %d: %s", status, string(data)),
+		}
+	}
+	var out memory.SyncResponse
+	if err := json.Unmarshal(data, &out); err != nil {
+		return memory.SyncResponse{}, usedURL, err
 	}
 	return out, usedURL, nil
 }
