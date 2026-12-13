@@ -1,0 +1,5 @@
+{
+  "name": "orch-memory",
+  "version": "0.1.0",
+  "description": "Cross-node shared memory auto-recall and proactive capture via agy-orch"
+}

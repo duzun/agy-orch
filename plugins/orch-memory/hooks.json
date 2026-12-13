@@ -1,0 +1,18 @@
+{
+  "orch-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/session-start.sh",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./hooks/pre-invocation.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}
