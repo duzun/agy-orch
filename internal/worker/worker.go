@@ -500,6 +500,15 @@ func (m *Manager) runNative(task *state.Task) error {
 			reason := strFromMap(ctxMap, "reason")
 			result, err = m.rc.RestartNow(context.Background(), caller.CanonicalID(), reason)
 		}
+	case "remote_control.wake":
+		if m.rc == nil {
+			err = errors.New("remote-control watchdog not initialized")
+		} else if caller.IsPeer() && !m.rc.AllowPeerRestart() {
+			err = remotecontrol.ErrPeerRestartDenied
+		} else {
+			reason := strFromMap(ctxMap, "reason")
+			result, err = m.rc.WakeNow(context.Background(), caller.CanonicalID(), reason)
+		}
 	default:
 		err = fmt.Errorf("unknown native capability: %s", task.Capability)
 	}

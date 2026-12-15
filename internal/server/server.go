@@ -193,6 +193,7 @@ func (s *Server) routes() {
 	s.localMux.HandleFunc("POST /v1/remote-control/standby", s.handleRemoteControlStandby)
 	s.localMux.HandleFunc("GET /v1/peers/{id}/remote-control", s.handlePeerRemoteControlStatus)
 	s.localMux.HandleFunc("POST /v1/peers/{id}/remote-control/restart", s.handlePeerRemoteControlRestart)
+	s.localMux.HandleFunc("POST /v1/peers/{id}/remote-control/wake", s.handlePeerRemoteControlWake)
 	// Local Shared Memory API (Bearer-protected, loopback-only)
 	s.localMux.HandleFunc("GET /api/memory/search", s.handleMemorySearch)
 	s.localMux.HandleFunc("GET /api/memory/summary", s.handleMemorySummary)
@@ -220,6 +221,7 @@ func (s *Server) routes() {
 	s.peerMux.HandleFunc("GET /v1/events", s.handleEvents)
 	s.peerMux.HandleFunc("GET /v1/remote-control", s.handleRemoteControlStatus)
 	s.peerMux.HandleFunc("POST /v1/remote-control/restart", s.handleRemoteControlRestart)
+	s.peerMux.HandleFunc("POST /v1/remote-control/wake", s.handleRemoteControlWake)
 	s.peerMux.HandleFunc("POST /v1/memory/sync", s.handlePeerMemorySync)
 }
 
@@ -645,8 +647,12 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": err.Error()})
 		return
 	}
-	if capDef.Name == "remote_control.restart" && caller.IsPeer() && s.rc != nil && !s.rc.AllowPeerRestart() {
-		_ = s.store.AppendAudit(actor, "peer.rc_restart_denied", req.Capability, map[string]any{
+	if (capDef.Name == "remote_control.restart" || capDef.Name == "remote_control.wake") && caller.IsPeer() && s.rc != nil && !s.rc.AllowPeerRestart() {
+		auditAction := "peer.rc_restart_denied"
+		if capDef.Name == "remote_control.wake" {
+			auditAction = "peer.rc_wake_denied"
+		}
+		_ = s.store.AppendAudit(actor, auditAction, req.Capability, map[string]any{
 			"error": remotecontrol.ErrPeerRestartDenied.Error(),
 		})
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": remotecontrol.ErrPeerRestartDenied.Error()})
@@ -1815,6 +1821,13 @@ func (s *Server) handleRemoteControlWake(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	actor := actorFromCtx(r.Context())
+	if peerCN := peerCNFromCtx(r.Context()); peerCN != "" && !s.rc.AllowPeerRestart() {
+		_ = s.store.AppendAudit(actor, "peer.rc_wake_denied", s.bundle.Node.NodeID, map[string]any{
+			"reason": "allow_peer_restart is false",
+		})
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": remotecontrol.ErrPeerRestartDenied.Error()})
+		return
+	}
 	var req struct {
 		Reason string `json:"reason"`
 	}
@@ -1928,6 +1941,34 @@ func (s *Server) handlePeerRemoteControlRestart(w http.ResponseWriter, r *http.R
 		return
 	}
 	resp, usedURL, err := s.peerClient.RemoteControlRestart(r.Context(), peerID, req.Reason)
+	if err != nil {
+		writePeerProxyError(w, err)
+		return
+	}
+	resp["peer_url"] = usedURL
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePeerRemoteControlWake(w http.ResponseWriter, r *http.Request) {
+	peerID := r.PathValue("id")
+	if peerID == s.bundle.Node.NodeID {
+		s.handleRemoteControlWake(w, r)
+		return
+	}
+	if s.peerClient == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "peer client not configured"})
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json: " + err.Error()})
+			return
+		}
+	}
+	resp, usedURL, err := s.peerClient.RemoteControlWake(r.Context(), peerID, req.Reason)
 	if err != nil {
 		writePeerProxyError(w, err)
 		return

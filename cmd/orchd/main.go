@@ -67,9 +67,9 @@ Subcommands:
   mcp     Start the stdio MCP server forwarding to local orchd
   ctl     Local control & emergency kill-switch CLI:
             health | capabilities | sessions | profile | peers | peer-capabilities |
-            rc-status | rc-restart | rc-wake | rc-standby | memory-status | memory-sync |
-            tasks | status | submit | approve | cancel | stop-all | audit |
-            ca-init | cert-issue | cert-info`)
+            rc-status [node_id] | rc-restart [node_id] | rc-wake [node_id] | rc-standby |
+            memory-status | memory-sync | tasks | status | submit | approve | cancel |
+            stop-all | audit | ca-init | cert-issue | cert-info`)
 }
 
 func runServe(args []string) error {
@@ -424,6 +424,13 @@ func runCtl(args []string) error {
 		body := map[string]any{}
 		if strings.TrimSpace(*reason) != "" {
 			body["reason"] = strings.TrimSpace(*reason)
+		}
+		nodeID := ""
+		if fs.NArg() >= 1 {
+			nodeID = strings.TrimSpace(fs.Arg(0))
+		}
+		if nodeID != "" && nodeID != bundle.Node.NodeID {
+			return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/peers/"+url.PathEscape(nodeID)+"/remote-control/wake", body)
 		}
 		return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/remote-control/wake", body)
 	case "rc-standby":

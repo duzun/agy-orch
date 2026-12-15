@@ -83,6 +83,7 @@ var sensitiveOrchestratorMarkers = []string{
 	"orch_peer_capabilities",
 	"orch_rc_status",
 	"orch_rc_restart",
+	"orch_rc_wake",
 	"orchd mcp",
 	"agy-orch",
 	"local.token",
@@ -138,12 +139,12 @@ func evaluateACPPermission(capDef registry.CapabilityStatus, mode string, pol *p
 }
 
 // evaluateACPPermissionForSession enforces capability policy on ACP session/request_permission callbacks:
-// - Regular workers: orchestrator MCP tools and secret files are always denied.
-// - Allowlisted coordinator sessions: secret files and admin/approval tools (orch_stop_all,
-//   orch_task_approve) remain denied, while delegation/status orchestrator MCP tools are permitted.
-// - Read-only capabilities (mode == "plan") deny non-read-only mutating/exec tool calls.
-// - Already-approved accept-edits / auto capabilities validate any reported file paths against
-//   caller + node allowed/denied path policy and auto-approve in-workspace sandbox callbacks.
+//   - Regular workers: orchestrator MCP tools and secret files are always denied.
+//   - Allowlisted coordinator sessions: secret files and admin/approval tools (orch_stop_all,
+//     orch_task_approve) remain denied, while delegation/status orchestrator MCP tools are permitted.
+//   - Read-only capabilities (mode == "plan") deny non-read-only mutating/exec tool calls.
+//   - Already-approved accept-edits / auto capabilities validate any reported file paths against
+//     caller + node allowed/denied path policy and auto-approve in-workspace sandbox callbacks.
 func evaluateACPPermissionForSession(capDef registry.CapabilityStatus, mode string, pol *policy.Engine, caller policy.Principal, req acpPermissionRequest, isCoordinator bool) (acpPermissionResponse, acpPermissionDecision) {
 	kind := strings.ToLower(strings.TrimSpace(req.ToolCall.Kind))
 	title := strings.TrimSpace(req.ToolCall.Title)

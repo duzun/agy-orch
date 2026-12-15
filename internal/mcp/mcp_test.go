@@ -33,6 +33,16 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 			_, _ = w.Write([]byte(`{"node_id":"node-b","remote_control":{"health":"healthy","manual_restarts":1}}`))
 			return
 		}
+		if r.URL.Path == "/v1/remote-control/wake" && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"awake","action":"already_running","node_id":"node-b"}`))
+			return
+		}
+		if r.URL.Path == "/v1/peers/node-a/remote-control/wake" && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"awake","action":"started","node_id":"node-a"}`))
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer ts.Close()
@@ -45,6 +55,8 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"orch_health","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"orch_rc_status","arguments":{"node_id":"node-a"}}}`,
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"orch_rc_restart","arguments":{"reason":"test"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"orch_rc_wake","arguments":{"reason":"local wake"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"orch_rc_wake","arguments":{"node_id":"node-a","reason":"remote wake"}}}`,
 	}, "\n") + "\n"
 
 	var out bytes.Buffer
@@ -54,8 +66,8 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 6 {
-		t.Fatalf("expected 6 responses (notification produces none), got %d:\n%s", len(lines), out.String())
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 responses (notification produces none), got %d:\n%s", len(lines), out.String())
 	}
 
 	// 1. initialize
@@ -76,8 +88,8 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 	var r3 map[string]any
 	_ = json.Unmarshal([]byte(lines[2]), &r3)
 	tools := r3["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 19 {
-		t.Fatalf("expected 19 tools, got %d", len(tools))
+	if len(tools) != 20 {
+		t.Fatalf("expected 20 tools, got %d", len(tools))
 	}
 
 	// 4. tools/call orch_health
@@ -92,8 +104,8 @@ func TestMCPStdioInitializeListAndCall(t *testing.T) {
 		t.Fatalf("unexpected orch_health content: %s", content)
 	}
 
-	// 5. tools/call orch_rc_status & orch_rc_restart
-	for idx, wantSub := range []string{`"health":"healthy"`, `"manual_restarts":1`} {
+	// 5. tools/call orch_rc_status, orch_rc_restart, and orch_rc_wake (local + remote)
+	for idx, wantSub := range []string{`"health":"healthy"`, `"manual_restarts":1`, `"action":"already_running"`, `"action":"started"`} {
 		var resp map[string]any
 		_ = json.Unmarshal([]byte(lines[4+idx]), &resp)
 		res := resp["result"].(map[string]any)

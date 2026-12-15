@@ -412,3 +412,219 @@ func TestRemoteControlWakeAndStandbyEndpoints(t *testing.T) {
 		t.Fatalf("expected 200 on standby when idle, code=%d stopCalls=%d", okStandby.StatusCode, be.stopCalls)
 	}
 }
+
+func TestRemoteControlPeerWakeAndNativeCapability(t *testing.T) {
+	tmp := t.TempDir()
+	secrets := filepath.Join(tmp, "secrets")
+	if _, err := config.InitCA(secrets, "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.IssueNodeCert(secrets, secrets, "node-a", []string{"127.0.0.1"}, []string{"node-a", "localhost"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.IssueNodeCert(secrets, secrets, "node-b", []string{"127.0.0.1"}, []string{"node-b", "localhost"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Node A: starts in standby with allow_peer_restart=true (default)
+	nodeACfg := config.DefaultNodeConfig()
+	nodeACfg.NodeID = "node-a"
+	nodeACfg.StateDB = filepath.Join(tmp, "node-a.db")
+	nodeACfg.RuntimeDir = filepath.Join(tmp, "run-a")
+	nodeACfg.RemoteControlWatchdog.IdleStopAfter = "60m"
+	nodeACfg.RemoteControlWatchdog.StartInStandby = true
+	nodeABundle := &config.Bundle{
+		Node:         nodeACfg,
+		Capabilities: config.DefaultCapabilitiesConfig(),
+		Peers: config.PeersConfig{Peers: []config.PeerDef{
+			{NodeID: "node-b", PrimaryURL: "https://127.0.0.1:1", Enabled: true},
+		}},
+		LocalToken: "tok-a-wake",
+		SecretsDir: secrets,
+	}
+	nodeAStore, err := state.Open(nodeACfg.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeAStore.Close()
+	nodeAPol := policy.New("node-a", 4, nil, nil, nil)
+	nodeAReg := registry.New(nodeABundle.Capabilities.Capabilities, time.Minute)
+	nodeAMgr := worker.New(nodeACfg, nodeAStore, nodeAPol, nodeAReg)
+	nodeABE := &stubRCBackend{unit: remotecontrol.UnitInfo{
+		LoadState: "loaded", UnitFileState: "disabled", ActiveState: "inactive", SubState: "dead",
+	}}
+	nodeAProbe := &stubRCProbe{now: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)}
+	nodeARC := remotecontrol.NewWithDeps(nodeACfg.RemoteControlWatchdog, nodeABE, nodeAProbe, func(actor, action, target string, details any) {
+		_ = nodeAStore.AppendAudit(actor, action, target, details)
+	})
+	nodeARC.SetPostRestartWait(0)
+	nodeAMgr.SetRemoteControl(nodeARC)
+	nodeASrv := New(nodeABundle, nodeAStore, nodeAPol, nodeAReg, nodeAMgr, nil)
+	nodeASrv.SetRemoteControl(nodeARC)
+
+	nodeATLS, err := peer.NewServerTLSConfig(secrets, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeAPeerTS := httptest.NewUnstartedServer(nodeASrv.PeerHandler())
+	nodeAPeerTS.TLS = nodeATLS
+	nodeAPeerTS.StartTLS()
+	defer nodeAPeerTS.Close()
+
+	nodeALocalTS := httptest.NewServer(nodeASrv.Handler())
+	defer nodeALocalTS.Close()
+
+	// Node B: client to node-a, and denies peer wake/restart on itself (allow_peer_restart=false)
+	denyPeer := false
+	nodeBCfg := config.DefaultNodeConfig()
+	nodeBCfg.NodeID = "node-b"
+	nodeBCfg.StateDB = filepath.Join(tmp, "node-b.db")
+	nodeBCfg.RuntimeDir = filepath.Join(tmp, "run-b")
+	nodeBCfg.RemoteControlWatchdog.AllowPeerRestart = &denyPeer
+	nodeBCfg.RemoteControlWatchdog.IdleStopAfter = "60m"
+	nodeBCfg.RemoteControlWatchdog.StartInStandby = true
+	nodeBPeers := []config.PeerDef{
+		{NodeID: "node-a", PrimaryURL: nodeAPeerTS.URL, TLSServerName: "node-a", Enabled: true},
+	}
+	nodeBBundle := &config.Bundle{
+		Node:         nodeBCfg,
+		Capabilities: config.DefaultCapabilitiesConfig(),
+		Peers:        config.PeersConfig{Peers: nodeBPeers},
+		LocalToken:   "tok-b-wake",
+		SecretsDir:   secrets,
+	}
+	nodeBStore, err := state.Open(nodeBCfg.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nodeBStore.Close()
+	nodeBPol := policy.New("node-b", 4, nil, nil, nil)
+	nodeBReg := registry.New(nodeBBundle.Capabilities.Capabilities, time.Minute)
+	nodeBMgr := worker.New(nodeBCfg, nodeBStore, nodeBPol, nodeBReg)
+	nodeBBE := &stubRCBackend{unit: remotecontrol.UnitInfo{
+		LoadState: "loaded", UnitFileState: "disabled", ActiveState: "inactive", SubState: "dead",
+	}}
+	nodeBRC := remotecontrol.NewWithDeps(nodeBCfg.RemoteControlWatchdog, nodeBBE, nodeAProbe, nil)
+	nodeBRC.SetPostRestartWait(0)
+	nodeBMgr.SetRemoteControl(nodeBRC)
+	nodeBClient := peer.NewClient("node-b", secrets, nodeBPeers)
+	nodeBSrv := New(nodeBBundle, nodeBStore, nodeBPol, nodeBReg, nodeBMgr, nodeBClient)
+	nodeBSrv.SetRemoteControl(nodeBRC)
+
+	nodeBLocalTS := httptest.NewServer(nodeBSrv.Handler())
+	defer nodeBLocalTS.Close()
+
+	nodeBTLS, err := peer.NewServerTLSConfig(secrets, "node-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeBPeerTS := httptest.NewUnstartedServer(nodeBSrv.PeerHandler())
+	nodeBPeerTS.TLS = nodeBTLS
+	nodeBPeerTS.StartTLS()
+	defer nodeBPeerTS.Close()
+
+	// 1. Peer wake from standby -> awake via node-b local proxy -> node-a peerMux
+	wake1 := doReq(t, nodeBLocalTS, nodeBBundle.LocalToken, "POST", "/v1/peers/node-a/remote-control/wake", map[string]any{
+		"reason": "user requested remote wake",
+	})
+	if wake1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on peer remote-control wake, got %d", wake1.StatusCode)
+	}
+	var w1Body map[string]any
+	_ = json.NewDecoder(wake1.Body).Decode(&w1Body)
+	wake1.Body.Close()
+	if w1Body["status"] != "awake" || w1Body["action"] != "started" || w1Body["peer_url"] != nodeAPeerTS.URL || nodeABE.startCalls != 1 {
+		t.Fatalf("unexpected first peer wake response: %+v startCalls=%d", w1Body, nodeABE.startCalls)
+	}
+
+	// Verify audit attribution recorded "peer:node-b" on node-a
+	audits, err := nodeAStore.ListAudit(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPeerAudit := false
+	for _, a := range audits {
+		if a.Actor == "peer:node-b" && a.Action == "remote_control.wake" {
+			foundPeerAudit = true
+			break
+		}
+	}
+	if !foundPeerAudit {
+		t.Fatalf("expected peer:node-b remote_control.wake audit on node-a, got %+v", audits)
+	}
+
+	// 2. Idempotent repeat peer wake while already awake returns action=already_running without restarting
+	wake2 := doReq(t, nodeBLocalTS, nodeBBundle.LocalToken, "POST", "/v1/peers/node-a/remote-control/wake", map[string]any{
+		"reason": "repeat wake",
+	})
+	if wake2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on repeat peer wake, got %d", wake2.StatusCode)
+	}
+	var w2Body map[string]any
+	_ = json.NewDecoder(wake2.Body).Decode(&w2Body)
+	wake2.Body.Close()
+	if w2Body["status"] != "awake" || w2Body["action"] != "already_running" || nodeABE.startCalls != 1 || nodeABE.restartCalls != 0 {
+		t.Fatalf("expected idempotent already_running without restart, got %+v start=%d restart=%d", w2Body, nodeABE.startCalls, nodeABE.restartCalls)
+	}
+
+	// 3. allow_peer_restart: false on node-b rejects peer POST /v1/remote-control/wake with 403
+	nodeAClientTLS, err := peer.NewClientTLSConfig(secrets, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeADirect := &http.Client{Transport: &http.Transport{TLSClientConfig: nodeAClientTLS}}
+	denyReq, _ := http.NewRequest("POST", nodeBPeerTS.URL+"/v1/remote-control/wake", strings.NewReader(`{"reason":"blocked"}`))
+	denyReq.Header.Set("Content-Type", "application/json")
+	denyResp, err := nodeADirect.Do(denyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyResp.Body.Close()
+	if denyResp.StatusCode != http.StatusForbidden || nodeBBE.startCalls != 0 {
+		t.Fatalf("expected 403 when allow_peer_restart=false on wake, got %d startCalls=%d", denyResp.StatusCode, nodeBBE.startCalls)
+	}
+
+	// 3b. allow_peer_restart: false on node-b also rejects peer remote_control.wake task with 403
+	denyTaskReq, _ := http.NewRequest("POST", nodeBPeerTS.URL+"/v1/tasks", strings.NewReader(`{"capability":"remote_control.wake","context":{"reason":"blocked"}}`))
+	denyTaskReq.Header.Set("Content-Type", "application/json")
+	denyTaskResp, err := nodeADirect.Do(denyTaskReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyTaskResp.Body.Close()
+	if denyTaskResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on peer remote_control.wake task when allow_peer_restart=false, got %d", denyTaskResp.StatusCode)
+	}
+
+	// 4. Native task capability remote_control.wake works locally on node-b (wakes standby -> started)
+	taskResp := doReq(t, nodeBLocalTS, nodeBBundle.LocalToken, "POST", "/v1/tasks", map[string]any{
+		"capability": "remote_control.wake",
+		"context":    map[string]any{"reason": "native capability wake"},
+	})
+	if taskResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for remote_control.wake task, got %d", taskResp.StatusCode)
+	}
+	var taskBody struct {
+		Task struct {
+			Status string `json:"status"`
+			Result struct {
+				Action string               `json:"action"`
+				Status remotecontrol.Status `json:"status"`
+			} `json:"result"`
+		} `json:"task"`
+	}
+	_ = json.NewDecoder(taskResp.Body).Decode(&taskBody)
+	taskResp.Body.Close()
+	if taskBody.Task.Status != "completed" || taskBody.Task.Result.Action != "started" || nodeBBE.startCalls != 1 {
+		t.Fatalf("unexpected remote_control.wake task result: %+v startCalls=%d", taskBody.Task, nodeBBE.startCalls)
+	}
+
+	// 5. Self-targeting POST /v1/peers/node-b/remote-control/wake routes locally (already_running)
+	selfWake := doReq(t, nodeBLocalTS, nodeBBundle.LocalToken, "POST", "/v1/peers/node-b/remote-control/wake", map[string]any{"reason": "self"})
+	var selfBody map[string]any
+	_ = json.NewDecoder(selfWake.Body).Decode(&selfBody)
+	selfWake.Body.Close()
+	if selfWake.StatusCode != http.StatusOK || selfBody["action"] != "already_running" {
+		t.Fatalf("expected local self-wake already_running, status=%d body=%+v", selfWake.StatusCode, selfBody)
+	}
+}

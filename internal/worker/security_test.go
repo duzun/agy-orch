@@ -620,6 +620,20 @@ for line in sys.stdin:
 	if !decSubmit.Allowed {
 		t.Fatalf("expected coordinator ACP session to allow orch_task_submit, got denied: %+v", decSubmit)
 	}
+	// orch_rc_wake must be denied for regular workers (isCoordinator=false) and allowed for coordinators (isCoordinator=true).
+	wakeReq := acpPermissionRequest{
+		SessionID: coordConvID,
+		ToolCall:  acpPermissionToolCall{Title: "Call orch_rc_wake", Kind: "execute", RawInput: json.RawMessage(`{"node_id":"node-b","reason":"user request"}`)},
+		Options:   []acpPermissionOption{{OptionID: "allow_once", Kind: "allow_once"}, {OptionID: "reject_once", Kind: "reject_once"}},
+	}
+	_, decWakeWorker := evaluateACPPermissionForSession(planCap, "plan", pol, policy.LocalPrincipal("node-a"), wakeReq, false)
+	if decWakeWorker.Allowed {
+		t.Fatalf("expected regular worker ACP session to deny orch_rc_wake, got allowed: %+v", decWakeWorker)
+	}
+	_, decWakeCoord := evaluateACPPermissionForSession(planCap, "plan", pol, policy.LocalPrincipal("node-a"), wakeReq, true)
+	if !decWakeCoord.Allowed {
+		t.Fatalf("expected coordinator ACP session to allow orch_rc_wake, got denied: %+v", decWakeCoord)
+	}
 	for _, tc := range []struct{ title, input string }{
 		{"Call node-a-orch:orch_task_approve", `{"task_id":"tsk_1","decision":"approved"}`},
 		{"Emergency orch_stop_all", `{}`},

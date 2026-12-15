@@ -204,6 +204,17 @@ func allTools() []toolDef {
 			},
 		},
 		{
+			Name:        "orch_rc_wake",
+			Description: "Idempotently wake local or remote peer Antigravity Remote Control daemon out of standby over mTLS (refreshes idle timer if already active)",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"node_id": map[string]any{"type": "string", "description": "Optional peer node ID (e.g. node-a, node-b); omit for local node"},
+					"reason":  map[string]any{"type": "string", "description": "Optional audit reason for wake"},
+				},
+			},
+		},
+		{
 			Name:        "orch_memory_search",
 			Description: "Search shared cross-node memory using FTS5 BM25 relevance and optional scope/entity/kind filters",
 			InputSchema: map[string]any{
@@ -474,6 +485,16 @@ func (b *Bridge) dispatchTool(name string, args map[string]any) (int, []byte, er
 			return b.doHTTP("POST", "/v1/remote-control/restart", body)
 		}
 		return b.doHTTP("POST", "/v1/peers/"+url.PathEscape(nodeID)+"/remote-control/restart", body)
+	case "orch_rc_wake":
+		nodeID := strArg(args, "node_id")
+		body := map[string]any{}
+		if r := strArg(args, "reason"); r != "" {
+			body["reason"] = r
+		}
+		if nodeID == "" {
+			return b.doHTTP("POST", "/v1/remote-control/wake", body)
+		}
+		return b.doHTTP("POST", "/v1/peers/"+url.PathEscape(nodeID)+"/remote-control/wake", body)
 	case "orch_memory_search":
 		q := url.Values{}
 		if v := strArg(args, "query"); v != "" {

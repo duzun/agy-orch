@@ -772,6 +772,15 @@ func DefaultCapabilitiesConfig() CapabilitiesConfig {
 				LocalOnly:        false,
 				Enabled:          true,
 			},
+			{
+				Name:             "remote_control.wake",
+				Description:      "Idempotently wake local Antigravity Remote Control daemon out of standby (audited)",
+				Handler:          "native",
+				RequiresApproval: false,
+				ReadOnly:         false,
+				LocalOnly:        false,
+				Enabled:          true,
+			},
 		},
 	}
 }

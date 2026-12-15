@@ -452,6 +452,7 @@ func (c *Client) doWithFailover(ctx context.Context, peerID, method, path string
 			lastErr = err
 			continue
 		}
+		req.Header.Set("Accept", "application/json")
 		if rawBody != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -628,6 +629,29 @@ func (c *Client) RemoteControlRestart(ctx context.Context, peerID, reason string
 		return nil, usedURL, &HTTPStatusError{
 			StatusCode: status,
 			Message:    fmt.Sprintf("peer remote-control restart HTTP %d: %s", status, string(data)),
+		}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, usedURL, err
+	}
+	return out, usedURL, nil
+}
+
+// RemoteControlWake idempotently wakes a peer's Remote Control daemon out of standby over mTLS.
+func (c *Client) RemoteControlWake(ctx context.Context, peerID, reason string) (map[string]any, string, error) {
+	payload := map[string]any{}
+	if strings.TrimSpace(reason) != "" {
+		payload["reason"] = strings.TrimSpace(reason)
+	}
+	status, data, usedURL, err := c.doWithFailover(ctx, peerID, "POST", "/v1/remote-control/wake", payload, false)
+	if err != nil {
+		return nil, usedURL, err
+	}
+	if status >= 400 {
+		return nil, usedURL, &HTTPStatusError{
+			StatusCode: status,
+			Message:    fmt.Sprintf("peer remote-control wake HTTP %d: %s", status, string(data)),
 		}
 	}
 	var out map[string]any
