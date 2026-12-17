@@ -1,0 +1,9 @@
+#!/usr/bin/env sh
+# orch-wait — wait for an orchd task to reach a terminal status.
+# Convenience wrapper around `orchd ctl wait`.
+#
+# Usage:
+#   orch-wait [--timeout <duration>] [--interval <duration>] <task_id>
+#
+# Prints final status as JSON; exits 0 on "completed", non-zero otherwise.
+exec orchd ctl wait "$@"

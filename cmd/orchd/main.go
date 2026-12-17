@@ -69,7 +69,7 @@ Subcommands:
             health | capabilities | sessions | profile | peers | peer-capabilities |
             rc-status [node_id] | rc-restart [node_id] | rc-wake [node_id] | rc-standby |
             memory-status | memory-sync | tasks | status | submit | approve | cancel |
-            stop-all | audit | ca-init | cert-issue | cert-info`)
+            stop-all | audit | ca-init | cert-issue | cert-info | wait`)
 }
 
 func runServe(args []string) error {
@@ -275,7 +275,7 @@ func runCtl(args []string) error {
 		return err
 	}
 	if len(args) < 1 {
-		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|rc-wake|rc-standby|memory-status|memory-sync|tasks|status|submit|approve|cancel|stop-all|audit|ca-init|cert-issue|cert-info")
+		return fmt.Errorf("ctl requires an action: health|capabilities|sessions|profile|peers|peer-capabilities|rc-status|rc-restart|rc-wake|rc-standby|memory-status|memory-sync|tasks|status|submit|approve|cancel|wait|stop-all|audit|ca-init|cert-issue|cert-info")
 	}
 	action := args[0]
 	rest := args[1:]
@@ -442,6 +442,8 @@ func runCtl(args []string) error {
 			body["reason"] = strings.TrimSpace(*reason)
 		}
 		return ctlCall(baseURL, bundle.LocalToken, "POST", "/v1/remote-control/standby", body)
+	case "wait":
+		return runCtlWait(baseURL, bundle.LocalToken, rest)
 	case "memory-status":
 		return ctlCall(baseURL, bundle.LocalToken, "GET", "/api/memory/status", nil)
 	case "memory-sync":
