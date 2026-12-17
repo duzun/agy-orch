@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"agy-orch/internal/config"
-	"agy-orch/internal/peer"
-	"agy-orch/internal/policy"
-	"agy-orch/internal/registry"
-	"agy-orch/internal/state"
-	"agy-orch/internal/worker"
+	"github.com/duzun/agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/peer"
+	"github.com/duzun/agy-orch/internal/policy"
+	"github.com/duzun/agy-orch/internal/registry"
+	"github.com/duzun/agy-orch/internal/state"
+	"github.com/duzun/agy-orch/internal/worker"
 )
 
 func TestPeerListenerManagerDynamicBindAndUnbind(t *testing.T) {

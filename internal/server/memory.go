@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"agy-orch/internal/memory"
+	"github.com/duzun/agy-orch/internal/memory"
 )
 
 func (s *Server) SetMemory(m *memory.Manager) {

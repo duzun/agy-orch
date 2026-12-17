@@ -19,7 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/config"
 )
 
 var (

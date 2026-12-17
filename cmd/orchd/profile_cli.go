@@ -13,7 +13,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"agy-orch/internal/profiler"
+	"github.com/duzun/agy-orch/internal/profiler"
 )
 
 var ctlStdout io.Writer = os.Stdout

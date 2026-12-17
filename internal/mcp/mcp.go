@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/config"
 )
 
 type Bridge struct {

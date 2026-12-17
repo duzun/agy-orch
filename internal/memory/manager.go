@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/config"
 )
 
 // SyncRequest is the bidirectional CRDT sync payload sent over mTLS POST /v1/memory/sync.

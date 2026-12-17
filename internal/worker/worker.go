@@ -19,11 +19,11 @@ import (
 	"syscall"
 	"time"
 
-	"agy-orch/internal/config"
-	"agy-orch/internal/policy"
-	"agy-orch/internal/registry"
-	"agy-orch/internal/remotecontrol"
-	"agy-orch/internal/state"
+	"github.com/duzun/agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/policy"
+	"github.com/duzun/agy-orch/internal/registry"
+	"github.com/duzun/agy-orch/internal/remotecontrol"
+	"github.com/duzun/agy-orch/internal/state"
 )
 
 type runningProc struct {

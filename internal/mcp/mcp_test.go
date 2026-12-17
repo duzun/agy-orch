@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/config"
 )
 
 func TestMCPStdioInitializeListAndCall(t *testing.T) {

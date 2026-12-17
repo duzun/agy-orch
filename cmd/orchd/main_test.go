@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"agy-orch/internal/config"
-	"agy-orch/internal/profiler"
+	"github.com/duzun/agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/profiler"
 )
 
 func TestMCPAndCtlRefuseInsideIsolatedWorker(t *testing.T) {

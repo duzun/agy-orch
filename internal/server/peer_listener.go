@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/config"
 )
 
 // PeerListenerStatus describes the live binding status of one configured peer_listen address.

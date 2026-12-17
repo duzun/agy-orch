@@ -1,4 +1,4 @@
-module agy-orch
+module github.com/duzun/agy-orch
 
 go 1.27.1
 

@@ -13,9 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"agy-orch/internal/policy"
-	"agy-orch/internal/registry"
-	"agy-orch/internal/state"
+	"github.com/duzun/agy-orch/internal/policy"
+	"github.com/duzun/agy-orch/internal/registry"
+	"github.com/duzun/agy-orch/internal/state"
 )
 
 type acpPermissionDecision struct {
