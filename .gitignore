@@ -7,3 +7,14 @@
 hq/ROSTER.local.md
 hq/TASKS.md
 hq/TASKS.local.md
+*.key
+*.crt
+*.pem
+*.token
+secrets/
+.env
+.env.*
+coverage.*
+*.out
+.DS_Store
+
