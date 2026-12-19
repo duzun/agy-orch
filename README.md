@@ -28,6 +28,48 @@ go build -o orchd ./cmd/orchd
 
 `scripts/orch-wait` is a thin POSIX shell wrapper around `orchd ctl wait` that prints the final task JSON and exits `0` on `completed` (non-zero otherwise).
 
+## OpenHands integration (opt-in)
+`orchd` can delegate work to an [OpenHands](https://github.com/OpenHands) Agent Server / Agent Canvas instance as a first-class execution handler (`handler: openhands`). It is **strictly opt-in**: nodes without an `openhands:` block keep `enabled: false`, report `openhands.*` capabilities as `available: false` ("openhands disabled in node.yaml"), and incur zero overhead.
+
+### Capabilities
+| Capability | Mode | Behavior |
+|---|---|---|
+| `openhands.analyze` | `analyze` | Read-only analysis conversation. Auto-dispatched (`requires_approval: false` by default). |
+| `openhands.implement` | `implement` | Implementation conversation. **Requires approval** before dispatch. |
+| `openhands.automation` | `automation` | Dispatches an automation run (`POST /api/automation/v1/{id}/dispatch`) and polls it to a terminal status. **Requires approval**. |
+
+### Configuration (`node.yaml`)
+```yaml
+openhands:
+  enabled: true
+  base_url: http://127.0.0.1:8000        # http:// only for loopback hosts; https:// required remotely
+  api_key_file: ~/.openhands/agent-canvas/api-key.txt
+  default_agent_profile: my-profile      # name or UUID; optional
+  poll_interval: 3s                      # >= 500ms
+  default_max_iterations: 0              # 0 = server default
+  default_runtime: ""                    # "" | local | docker
+```
+The session API key is only ever read from `api_key_file` (or the `OPENHANDS_API_KEY` env fallback in the client) and sent as `X-Session-API-Key`; it is mtime-cached (rotated keys are picked up without restart) and never logged. Inline keys in `node.yaml` are rejected.
+
+### Task context keys
+- `workspace` (required, must pass `allowed_paths`/`denied_paths` policy)
+- `prompt` (or task `description`)
+- `conversation_id` — resume an existing conversation instead of starting one
+- `agent_profile` (name) / `agent_profile_id` (UUID) — overrides `default_agent_profile`
+- `worktree` (bool), `worktree_options` (`base`, `ref`, `branch_prefix`)
+- `max_iterations`, `max_budget_per_run`
+- `runtime` (`local` | `docker`)
+- `automation_id` — required for `openhands.automation`
+
+### Waiting on OpenHands work
+`scripts/oh-wait` is a portable, zero-token CLI waiter for OpenHands conversations and automation runs (no `orchd` involvement; it polls the Agent Server API directly):
+```sh
+scripts/oh-wait [--url <base_url>] [--key-file <path>] [--timeout <sec>] [--interval <sec>] <id>
+```
+Exit codes: `0` success (`finished`/`completed`/`skipped`), `1` terminal failure (`failed`/`error`/`stuck`/`paused`/`waiting_for_confirmation`/`deleting`/`cancelled`) or lookup error, `124` timeout, `2` usage error. Accepts `<automation_id>:<run_id>` compact form and `--automation <id>` to narrow run lookups. Configuration via `OPENHANDS_URL`, `OPENHANDS_API_KEY`, `OPENHANDS_API_KEY_FILE` env vars or flags.
+
+Peer nodes may dispatch `openhands.*` tasks through the standard `peers.yaml` `allowed_capabilities` gate (no separate config flag).
+
 ## Configuration (`~/.config/orch`)
 Default config directory is `~/.config/orch` (override with `--config-dir` or `ORCH_CONFIG_DIR`).
 

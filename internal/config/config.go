@@ -416,6 +416,141 @@ type NodeConfig struct {
 	CoordinatorConversations []string                    `yaml:"coordinator_conversations,omitempty" json:"coordinator_conversations,omitempty"`
 	RemoteControlWatchdog    RemoteControlWatchdogConfig `yaml:"remote_control_watchdog,omitempty" json:"remote_control_watchdog,omitempty"`
 	Memory                   MemoryConfig                `yaml:"memory,omitempty" json:"memory,omitempty"`
+	OpenHands                OpenHandsConfig             `yaml:"openhands,omitempty" json:"openhands,omitempty"`
+}
+
+// OpenHandsConfig opts a node into the OpenHands Agent Server handler.
+// Strictly opt-in: nodes without an openhands: block keep enabled=false.
+// The session API key is only ever read from APIKeyFile (or the
+// OPENHANDS_API_KEY env fallback in the client); inline keys are rejected.
+type OpenHandsConfig struct {
+	Enabled              bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	BaseURL              string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+	APIKeyFile           string `yaml:"api_key_file,omitempty" json:"api_key_file,omitempty"`
+	InlineAPIKey         string `yaml:"api_key,omitempty" json:"-"`
+	DefaultAgentProfile  string `yaml:"default_agent_profile,omitempty" json:"default_agent_profile,omitempty"`
+	PollInterval         string `yaml:"poll_interval,omitempty" json:"poll_interval,omitempty"`
+	DefaultMaxIterations int    `yaml:"default_max_iterations,omitempty" json:"default_max_iterations,omitempty"`
+	DefaultRuntime       string `yaml:"default_runtime,omitempty" json:"default_runtime,omitempty"`
+}
+
+const (
+	defaultOpenHandsBaseURL    = "http://127.0.0.1:8000"
+	defaultOpenHandsPollPeriod = "3s"
+	minOpenHandsPollPeriod     = 500 * time.Millisecond
+)
+
+// DefaultOpenHandsConfig returns the disabled-by-default OpenHands config.
+func DefaultOpenHandsConfig() OpenHandsConfig {
+	return OpenHandsConfig{Enabled: false}
+}
+
+// Normalized applies defaults and validates openhands config values.
+// http:// base URLs are only allowed for loopback hosts; remote hosts require
+// https://. Poll interval must parse and be at least 500ms.
+func (c OpenHandsConfig) Normalized() (OpenHandsConfig, error) {
+	out := c
+	if strings.TrimSpace(out.InlineAPIKey) != "" {
+		out.InlineAPIKey = ""
+		return out, fmt.Errorf("openhands.api_key inline secrets are forbidden; use openhands.api_key_file")
+	}
+	out.BaseURL = strings.TrimSpace(out.BaseURL)
+	if out.BaseURL == "" {
+		out.BaseURL = defaultOpenHandsBaseURL
+	}
+	base, err := ValidateOpenHandsBaseURL(out.BaseURL)
+	if err != nil {
+		return out, fmt.Errorf("invalid openhands.base_url: %w", err)
+	}
+	out.BaseURL = base
+
+	out.APIKeyFile = strings.TrimSpace(out.APIKeyFile)
+	if out.APIKeyFile == "" {
+		out.APIKeyFile = ExpandPath(filepath.Join("~", ".openhands", "agent-canvas", "api-key.txt"))
+	} else {
+		out.APIKeyFile = ExpandPath(out.APIKeyFile)
+	}
+
+	out.PollInterval = strings.TrimSpace(out.PollInterval)
+	if out.PollInterval == "" {
+		out.PollInterval = defaultOpenHandsPollPeriod
+	}
+	d, err := time.ParseDuration(out.PollInterval)
+	if err != nil {
+		return out, fmt.Errorf("invalid openhands.poll_interval %q: %w", out.PollInterval, err)
+	}
+	if d < minOpenHandsPollPeriod {
+		return out, fmt.Errorf("invalid openhands.poll_interval %q: must be >= %s", out.PollInterval, minOpenHandsPollPeriod)
+	}
+
+	out.DefaultAgentProfile = strings.TrimSpace(out.DefaultAgentProfile)
+	out.DefaultRuntime = strings.ToLower(strings.TrimSpace(out.DefaultRuntime))
+	switch out.DefaultRuntime {
+	case "", "local", "docker":
+	default:
+		return out, fmt.Errorf("invalid openhands.default_runtime %q: must be \"\", \"local\", or \"docker\"", c.DefaultRuntime)
+	}
+
+	if out.DefaultMaxIterations < 0 {
+		return out, fmt.Errorf("invalid openhands.default_max_iterations %d: must be >= 0", out.DefaultMaxIterations)
+	}
+	return out, nil
+}
+
+// PollIntervalDuration returns the normalized poll interval as a duration
+// (default 3s; invalid values fall back to the default).
+func (c OpenHandsConfig) PollIntervalDuration() time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(c.PollInterval))
+	if err != nil || d < minOpenHandsPollPeriod {
+		return 3 * time.Second
+	}
+	return d
+}
+
+// ValidateOpenHandsBaseURL enforces the loopback-safe URL policy shared by
+// config and the openhands client: http:// only for loopback hosts,
+// https:// required remotely; no userinfo, query, or fragment.
+func ValidateOpenHandsBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("empty openhands base_url")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("URL %q must use http:// or https://", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("URL %q must not embed userinfo", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("URL %q must not include query or fragment", raw)
+	}
+	host := u.Hostname()
+	if strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("URL %q missing host", raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		portNum, err := strconv.Atoi(portStr)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("URL %q has invalid port %q", raw, portStr)
+		}
+	}
+	if scheme == "http" {
+		loopback := strings.EqualFold(host, "localhost")
+		if !loopback {
+			if ip := net.ParseIP(host); ip != nil {
+				loopback = ip.IsLoopback()
+			}
+		}
+		if !loopback {
+			return "", fmt.Errorf("http:// is only allowed for loopback hosts; use https:// for %q", host)
+		}
+	}
+	return trimmed, nil
 }
 
 // IsCoordinatorConversation reports whether convID is explicitly opt-in allowlisted
@@ -677,9 +812,12 @@ func DefaultNodeConfig() NodeConfig {
 			"filesystem.write",
 			"project.implement",
 			"antigravity.delegate",
+			"openhands.implement",
+			"openhands.automation",
 		},
 		RemoteControlWatchdog: DefaultRemoteControlWatchdogConfig(),
 		Memory:                DefaultMemoryConfig(defaultHomeJoin(".local", "share", "orch")),
+		OpenHands:             DefaultOpenHandsConfig(),
 	}
 }
 
@@ -752,6 +890,32 @@ func DefaultCapabilitiesConfig() CapabilitiesConfig {
 				RequiresApproval: true,
 				ReadOnly:         false,
 				ProbeBin:         agyBin,
+				Enabled:          true,
+			},
+			{
+				Name:        "openhands.analyze",
+				Description: "Run an OpenHands agent conversation to analyze a workspace (read-only by convention)",
+				Handler:     "openhands",
+				Mode:        "analyze",
+				ReadOnly:    true,
+				Enabled:     true,
+			},
+			{
+				Name:             "openhands.implement",
+				Description:      "Run an OpenHands agent conversation that implements changes in a workspace (requires approval)",
+				Handler:          "openhands",
+				Mode:             "implement",
+				RequiresApproval: true,
+				ReadOnly:         false,
+				Enabled:          true,
+			},
+			{
+				Name:             "openhands.automation",
+				Description:      "Dispatch an OpenHands automation run and wait for its terminal status (requires approval)",
+				Handler:          "openhands",
+				Mode:             "automation",
+				RequiresApproval: true,
+				ReadOnly:         false,
 				Enabled:          true,
 			},
 			{
@@ -844,6 +1008,11 @@ func Load(configDir string) (*Bundle, error) {
 		return nil, fmt.Errorf("load node.yaml: %w", err)
 	}
 	node.Memory = memCfg
+	ohCfg, err := node.OpenHands.Normalized()
+	if err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.OpenHands = ohCfg
 	if len(node.CoordinatorConversations) > 0 {
 		seen := make(map[string]bool, len(node.CoordinatorConversations))
 		clean := make([]string, 0, len(node.CoordinatorConversations))

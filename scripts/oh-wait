@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""oh-wait — zero-token CLI waiter for OpenHands Agent Server runs/conversations.
+
+Portable replacement for the out-of-band waiter, shipped with this repo. It
+polls the OpenHands Agent Server REST API directly (no LLM tokens consumed)
+and exits with a machine-readable status when a conversation or automation
+run reaches a terminal state.
+
+Usage:
+  oh-wait [--url <base_url>] [--key-file <path>] [--timeout <sec>]
+          [--interval <sec>] [--type auto|run|conv]
+          [--automation <automation_id>] <id>
+
+  <id> is a conversation UUID or automation run UUID; it also accepts the
+  compact form "<automation_id>:<run_id>".
+
+Configuration (first match wins):
+  --url,  env OPENHANDS_URL          (default http://127.0.0.1:8000)
+  --key,  env OPENHANDS_API_KEY      session API key sent as X-Session-API-Key
+  --key-file, env OPENHANDS_API_KEY_FILE
+         default ~/.openhands/agent-canvas/api-key.txt
+
+Exit codes:
+  0    terminal success (conversation finished; run completed/skipped)
+  1    terminal failure (failed/error/stuck/paused/waiting_for_confirmation/
+       deleting/cancelled), or lookup/lookup-auth error
+  124  timeout — last known JSON printed to stdout, note on stderr
+  2    usage error
+
+Status sets mirror the OpenHands API:
+  ConversationExecutionStatus: idle, running, paused, waiting_for_confirmation,
+    finished, error, stuck, deleting
+  RunStatus: PENDING, RUNNING, COMPLETED, FAILED, CANCELLED, SKIPPED
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_URL = "http://127.0.0.1:8000"
+DEFAULT_KEY_FILE = "~/.openhands/agent-canvas/api-key.txt"
+
+ACTIVE_STATUSES = {"pending", "running", "idle"}
+SUCCESS_STATUSES = {"completed", "finished", "stopped", "skipped"}
+FAILURE_STATUSES = {
+    "failed",
+    "error",
+    "cancelled",
+    "canceled",
+    "paused",
+    "waiting_for_confirmation",
+    "stuck",
+    "deleting",
+}
+
+
+class HttpError(RuntimeError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def load_api_key(args: argparse.Namespace) -> str:
+    env_key = os.environ.get("OPENHANDS_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_path = os.path.expanduser(args.key_file or DEFAULT_KEY_FILE)
+    try:
+        with open(key_path, "r", encoding="utf-8") as f:
+            key = f.read().strip()
+    except OSError as exc:
+        raise RuntimeError(f"failed to read API key from {key_path}: {exc}") from exc
+    if not key:
+        raise RuntimeError(f"API key file is empty: {key_path}")
+    return key
+
+
+def get_base_url(args: argparse.Namespace) -> str:
+    url = (args.url or os.environ.get("OPENHANDS_URL", "").strip() or DEFAULT_URL).strip()
+    return url.rstrip("/")
+
+
+def api_get_json(base_url: str, path: str, api_key: str, timeout: float = 15.0):
+    url = f"{base_url}{path}"
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"X-Session-API-Key": api_key, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return json.loads(body)
+    except urllib.error.HTTPError as exc:
+        raise HttpError(exc.code, f"GET {path} returned HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"GET {path} failed: {exc.reason}") from exc
+
+
+def fetch_conversation(base_url: str, conv_id: str, api_key: str) -> dict:
+    encoded = urllib.parse.quote(conv_id, safe="")
+    data = api_get_json(base_url, f"/api/conversations/{encoded}", api_key)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"unexpected conversation response type: {type(data).__name__}")
+    return data
+
+
+def list_automations(base_url: str, api_key: str) -> list[dict]:
+    automations: list[dict] = []
+    offset = 0
+    limit = 100
+    while True:
+        data = api_get_json(base_url, f"/api/automation/v1?limit={limit}&offset={offset}", api_key)
+        batch = data.get("automations") or []
+        automations.extend(batch)
+        total = data.get("total")
+        if len(batch) < limit or (isinstance(total, int) and len(automations) >= total):
+            break
+        offset += limit
+    return automations
+
+
+def find_run_in_automation(
+    base_url: str,
+    automation_id: str,
+    run_id: str,
+    api_key: str,
+    max_pages: int | None = None,
+) -> tuple[dict | None, int]:
+    encoded_auto = urllib.parse.quote(automation_id, safe="")
+    offset = 0
+    limit = 100
+    pages = 0
+    while True:
+        data = api_get_json(
+            base_url, f"/api/automation/v1/{encoded_auto}/runs?limit={limit}&offset={offset}", api_key
+        )
+        runs = data.get("runs") or []
+        for run in runs:
+            if run.get("id") == run_id:
+                return run, offset
+        pages += 1
+        total = data.get("total")
+        if len(runs) < limit or (isinstance(total, int) and offset + len(runs) >= total):
+            break
+        if max_pages is not None and pages >= max_pages:
+            break
+        offset += limit
+    return None, -1
+
+
+def fetch_run(base_url: str, run_id: str, api_key: str, state: dict) -> dict | None:
+    automation_id: str | None = state.get("automation_id")
+    if automation_id:
+        encoded_auto = urllib.parse.quote(automation_id, safe="")
+        hint_offset = int(state.get("offset_hint", 0))
+        offsets = [0] if hint_offset == 0 else [0, hint_offset]
+        for off in offsets:
+            data = api_get_json(
+                base_url, f"/api/automation/v1/{encoded_auto}/runs?limit=100&offset={off}", api_key
+            )
+            for run in data.get("runs") or []:
+                if run.get("id") == run_id:
+                    state["offset_hint"] = off
+                    return run
+        run, found_off = find_run_in_automation(base_url, automation_id, run_id, api_key)
+        if run is not None:
+            state["offset_hint"] = found_off
+            return run
+        return None
+
+    # Optional direct endpoint check once if a future server supports
+    # GET /api/automation/v1/runs/{run_id}
+    if not state.get("skip_direct_run"):
+        encoded_run = urllib.parse.quote(run_id, safe="")
+        try:
+            data = api_get_json(base_url, f"/api/automation/v1/runs/{encoded_run}", api_key)
+            if isinstance(data, dict) and data.get("id") == run_id:
+                state["direct_run"] = True
+                return data
+        except HttpError as exc:
+            if exc.status in (404, 405):
+                state["skip_direct_run"] = True
+            else:
+                raise
+
+    # Discover owning automation via recent runs first (page 0), then deeper.
+    automations = list_automations(base_url, api_key)
+    for auto in automations:
+        aid = auto.get("id")
+        if not aid:
+            continue
+        run, off = find_run_in_automation(base_url, aid, run_id, api_key, max_pages=1)
+        if run is not None:
+            state["automation_id"] = aid
+            state["offset_hint"] = off
+            return run
+
+    for auto in automations:
+        aid = auto.get("id")
+        if not aid:
+            continue
+        run, off = find_run_in_automation(base_url, aid, run_id, api_key)
+        if run is not None:
+            state["automation_id"] = aid
+            state["offset_hint"] = off
+            return run
+
+    return None
+
+
+def extract_status(obj: dict, kind: str) -> str:
+    if kind == "conv":
+        raw = obj.get("execution_status") or obj.get("status") or ""
+    else:
+        raw = obj.get("status") or obj.get("execution_status") or ""
+    return str(raw).strip().lower()
+
+
+def classify_exit_code(obj: dict, status: str) -> int | None:
+    if status in ACTIVE_STATUSES:
+        return None
+    if status in FAILURE_STATUSES:
+        return 1
+    if status in SUCCESS_STATUSES:
+        if obj.get("error_detail") or obj.get("error"):
+            return 1
+        return 0
+    # Unknown status: keep polling unless it looks terminally failed.
+    return None
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        prog="oh-wait",
+        description=(
+            "Wait silently for an OpenHands Agent Server automation run or "
+            "conversation to reach a terminal state, then print its final JSON object."
+        ),
+    )
+    ap.add_argument("--url", default=None, help="Agent Server base URL (env OPENHANDS_URL)")
+    ap.add_argument("--key", default=None, help="session API key (env OPENHANDS_API_KEY)")
+    ap.add_argument(
+        "--key-file",
+        default=os.environ.get("OPENHANDS_API_KEY_FILE", DEFAULT_KEY_FILE),
+        help=f"path to session API key file (default {DEFAULT_KEY_FILE})",
+    )
+    ap.add_argument(
+        "--timeout", type=float, default=300.0, help="max seconds to wait (exit 124 on timeout; default 300)"
+    )
+    ap.add_argument(
+        "--interval", type=float, default=3.0, help="polling interval in seconds (default 3)"
+    )
+    ap.add_argument(
+        "--type",
+        choices=("auto", "run", "conv"),
+        default="auto",
+        help="target type: auto (detect conv then run), run, or conv (default auto)",
+    )
+    ap.add_argument(
+        "--automation",
+        default=None,
+        help="optional automation UUID to narrow run lookups (or pass <automation_id>:<run_id>)",
+    )
+    ap.add_argument("id", help="Run ID or Conversation ID (also accepts <automation_id>:<run_id>)")
+    args = ap.parse_args(argv)
+    if args.interval < 0:
+        ap.error("--interval must be >= 0")
+    if args.timeout < 0:
+        ap.error("--timeout must be >= 0")
+    return args
+
+
+def resolve_initial(
+    base_url: str, target_id: str, kind: str, api_key: str, run_state: dict
+) -> tuple[str, dict]:
+    if kind == "conv":
+        return "conv", fetch_conversation(base_url, target_id, api_key)
+
+    if kind == "run":
+        run = fetch_run(base_url, target_id, api_key, run_state)
+        if run is None:
+            raise HttpError(404, f"run {target_id} not found")
+        return "run", run
+
+    # auto: try conversation first, then automation run
+    try:
+        return "conv", fetch_conversation(base_url, target_id, api_key)
+    except HttpError as exc:
+        if exc.status not in (404, 422):
+            raise
+
+    run = fetch_run(base_url, target_id, api_key, run_state)
+    if run is not None:
+        return "run", run
+    raise HttpError(404, f"id {target_id} not found as conversation or automation run")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    target_id = args.id.strip()
+    run_state: dict = {}
+    if args.automation:
+        run_state["automation_id"] = args.automation.strip()
+    elif ":" in target_id:
+        auto_part, run_part = target_id.split(":", 1)
+        if auto_part and run_part:
+            run_state["automation_id"] = auto_part.strip()
+            target_id = run_part.strip()
+            if args.type == "auto":
+                args.type = "run"
+
+    api_key = (args.key or "").strip()
+    if not api_key:
+        try:
+            api_key = load_api_key(args)
+        except RuntimeError as exc:
+            print(f"oh-wait: {exc}", file=sys.stderr)
+            return 1
+
+    base_url = get_base_url(args)
+    deadline = time.monotonic() + args.timeout
+
+    resolved_kind: str | None = None
+    last_obj: dict | None = None
+    last_status = "unknown"
+
+    try:
+        resolved_kind, last_obj = resolve_initial(base_url, target_id, args.type, api_key, run_state)
+    except HttpError as exc:
+        print(f"oh-wait: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - report any startup failure plainly
+        print(f"oh-wait: {exc}", file=sys.stderr)
+        return 1
+
+    while True:
+        assert last_obj is not None and resolved_kind is not None
+        last_status = extract_status(last_obj, resolved_kind)
+        exit_code = classify_exit_code(last_obj, last_status)
+        if exit_code is not None:
+            print(json.dumps(last_obj, indent=2))
+            return exit_code
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(json.dumps(last_obj, indent=2))
+            print(
+                f"oh-wait: timed out after {args.timeout:g}s waiting for {resolved_kind} "
+                f"{target_id} (last status: {last_status or 'unknown'})",
+                file=sys.stderr,
+            )
+            return 124
+
+        time.sleep(min(args.interval, remaining))
+
+        try:
+            if resolved_kind == "conv":
+                last_obj = fetch_conversation(base_url, target_id, api_key)
+            else:
+                if run_state.get("direct_run"):
+                    encoded_run = urllib.parse.quote(target_id, safe="")
+                    fetched = api_get_json(base_url, f"/api/automation/v1/runs/{encoded_run}", api_key)
+                else:
+                    fetched = fetch_run(base_url, target_id, api_key, run_state)
+                if fetched is None:
+                    print(f"oh-wait: run {target_id} disappeared", file=sys.stderr)
+                    return 1
+                last_obj = fetched
+        except HttpError as exc:
+            if exc.status in (401, 403, 404, 422):
+                print(f"oh-wait: {exc}", file=sys.stderr)
+                return 1
+            # Transient 5xx: retry until timeout.
+        except Exception:  # noqa: BLE001 - transient network glitch: retry until timeout
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/duzun/agy-orch/internal/config"
+	"github.com/duzun/agy-orch/internal/openhands"
 	"github.com/duzun/agy-orch/internal/policy"
 	"github.com/duzun/agy-orch/internal/registry"
 	"github.com/duzun/agy-orch/internal/remotecontrol"
@@ -31,12 +32,16 @@ type runningProc struct {
 	pgid        int
 	convID      string
 	isACP       bool
+	isOH        bool
 	acpPool     *acpPool
 	attemptDone chan struct{}
 	cancel      context.CancelFunc
-	done        chan struct{}
-	cancelled   bool
-	mu          sync.Mutex
+	// cancelFn optionally performs handler-specific cancellation (e.g. OpenHands
+	// conversation interrupt). Invoked by terminateProcGroup on Cancel/StopAll/timeout.
+	cancelFn  func(context.Context)
+	done      chan struct{}
+	cancelled bool
+	mu        sync.Mutex
 }
 
 type Manager struct {
@@ -51,9 +56,16 @@ type Manager struct {
 	coordMu         sync.Mutex
 	coordPools      map[string]*acpPool
 	acpConvDir      string
+	ohClient        *openhands.Client
 
 	mu     sync.Mutex
 	active map[string]*runningProc
+}
+
+// SetOpenHandsClient wires the OpenHands Agent Server client used by the
+// "openhands" capability handler. Nodes without OpenHands never call this.
+func (m *Manager) SetOpenHandsClient(c *openhands.Client) {
+	m.ohClient = c
 }
 
 func New(cfg config.NodeConfig, store *state.Store, pol *policy.Engine, reg *registry.Registry) *Manager {
@@ -399,6 +411,8 @@ func (m *Manager) Dispatch(task *state.Task, capDef registry.CapabilityStatus) e
 		return m.runNative(task)
 	case "agy":
 		return m.startAgyAsync(task, capDef)
+	case "openhands":
+		return m.startOpenHandsAsync(task, capDef)
 	default:
 		_ = m.store.SetTaskResult(task.TaskID, "failed", nil, "unsupported handler: "+capDef.Handler)
 		return fmt.Errorf("unsupported handler: %s", capDef.Handler)
@@ -1422,7 +1436,20 @@ func (m *Manager) terminateProcGroup(rp *runningProc) {
 	convID := rp.convID
 	pool := rp.acpPool
 	pgid := rp.pgid
+	cancelFn := rp.cancelFn
 	rp.mu.Unlock()
+	if cancelFn != nil {
+		// Handler-specific cancellation (e.g. OpenHands conversation interrupt)
+		// with a bounded timeout; the runner goroutine closes rp.done when finished.
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cancelFn(cancelCtx)
+		select {
+		case <-rp.done:
+		case <-time.After(m.killGrace):
+		}
+		return
+	}
 	if isACP {
 		if pool == nil {
 			pool = m.acpPool

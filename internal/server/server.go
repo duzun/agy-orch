@@ -342,6 +342,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if s.rc != nil {
 		resp["remote_control"] = s.rc.Snapshot()
 	}
+	if s.bundle.Node.OpenHands.Enabled {
+		// Compact summary only; never exposes API keys or secrets.
+		resp["openhands"] = map[string]any{
+			"enabled":  true,
+			"base_url": s.bundle.Node.OpenHands.BaseURL,
+		}
+	}
 	if s.peerListeners != nil {
 		statuses := s.peerListeners.Snapshot()
 		bound := 0
@@ -728,6 +735,10 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+		}
+	} else if capDef.Handler == "openhands" {
+		if err := s.precheckOpenHandsSubmit(w, r, req, actor, caller, capDef, ctxMap); err != nil {
+			return
 		}
 	} else {
 		for _, k := range []string{"path", "workspace"} {
@@ -1296,6 +1307,93 @@ func isTerminalTaskStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+// validateOpenHandsAutomationID rejects empty or path-unsafe automation ids.
+func validateOpenHandsAutomationID(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("context.automation_id is required for openhands.automation")
+	}
+	if strings.ContainsRune(id, 0) || strings.Contains(id, "..") || strings.ContainsAny(id, "/\\\n\r ?#&%") {
+		return fmt.Errorf("invalid automation_id %q", id)
+	}
+	if len(id) > 200 {
+		return errors.New("automation_id too long")
+	}
+	return nil
+}
+
+// precheckOpenHandsSubmit runs synchronous policy pre-checks for openhands
+// submissions so invalid workspaces, denied paths, or unauthorized peer
+// conversation_ids are rejected with 400/403 before any approval or queueing.
+func (s *Server) precheckOpenHandsSubmit(w http.ResponseWriter, r *http.Request, req submitTaskRequest, actor string, caller policy.Principal, capDef registry.CapabilityStatus, ctxMap map[string]any) error {
+	mode := strings.TrimSpace(capDef.Mode)
+	if mode == "" {
+		mode = strings.TrimPrefix(strings.TrimSpace(capDef.Name), "openhands.")
+	}
+
+	if mode == "automation" {
+		automationID := strFromMapAny(ctxMap, "automation_id")
+		if err := validateOpenHandsAutomationID(automationID); err != nil {
+			_ = s.store.AppendAudit(actor, "task.rejected_automation", req.Capability, map[string]any{
+				"error": err.Error(),
+			})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return err
+		}
+		return nil
+	}
+
+	rawWS := strFromMapAny(ctxMap, "workspace", "path")
+	if strings.TrimSpace(rawWS) == "" {
+		_ = s.store.AppendAudit(actor, "task.rejected_workspace", req.Capability, map[string]any{
+			"error": policy.ErrWorkspaceRequired.Error(),
+		})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "workspace is required for openhands capabilities"})
+		return policy.ErrWorkspaceRequired
+	}
+	resolvedWS, err := s.policy.ValidateWorkspace(caller, rawWS)
+	if err != nil {
+		_ = s.store.AppendAudit(actor, "task.rejected_path", req.Capability, map[string]any{
+			"workspace": rawWS,
+			"error":     err.Error(),
+		})
+		status := http.StatusForbidden
+		if errors.Is(err, policy.ErrInvalidPath) || errors.Is(err, policy.ErrWorkspaceNotDir) || errors.Is(err, policy.ErrWorkspaceRequired) {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
+		return err
+	}
+	if convID := strFromMapAny(ctxMap, "conversation_id", "conversation"); convID != "" {
+		if err := policy.ValidateConversationIDFormat(convID); err != nil {
+			_ = s.store.AppendAudit(actor, "task.rejected_conversation", req.Capability, map[string]any{
+				"conversation_id": convID,
+				"error":           err.Error(),
+			})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return err
+		}
+		if caller.IsPeer() {
+			sess, err := s.store.GetSession(convID)
+			var sessOwner, sessWS string
+			sessExists := err == nil && sess != nil
+			if sessExists {
+				sessOwner = sess.OwnerPrincipal
+				sessWS = sess.Workspace
+			}
+			if err := s.policy.AuthorizeConversation(caller, convID, resolvedWS, sessOwner, sessWS, sessExists); err != nil {
+				_ = s.store.AppendAudit(actor, "task.rejected_conversation", req.Capability, map[string]any{
+					"conversation_id": convID,
+					"workspace":       resolvedWS,
+				})
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "conversation_id not authorized for caller"})
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Server) startRemoteTaskWatcher(taskID, recipientNode string) {

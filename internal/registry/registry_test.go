@@ -1,6 +1,8 @@
 package registry
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -162,4 +164,67 @@ func TestGetAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestHandlerProbeOpenHandsFailClosed(t *testing.T) {
+	defs := []config.CapabilityDef{
+		{Name: "openhands.analyze", Handler: "openhands", Mode: "analyze", Enabled: true},
+		{Name: "project.analyze", Handler: "agy", Mode: "plan", Enabled: true},
+	}
+
+	// No probe registered (openhands disabled in node.yaml): fail closed.
+	reg := New(defs, time.Minute)
+	st, ok := reg.Get("openhands.analyze")
+	if !ok || st.Available || st.Detail != "openhands disabled in node.yaml" {
+		t.Fatalf("expected fail-closed openhands status, got ok=%v %+v", ok, st)
+	}
+	// Non-openhands handlers are unaffected.
+	if st, ok := reg.Get("project.analyze"); !ok || !st.Available {
+		t.Fatalf("expected agy capability unaffected, got %+v", st)
+	}
+
+	// Probe registered and healthy: available (fresh registry, probe runs on first List).
+	probeCalls := 0
+	regHealthy := New(defs, time.Minute)
+	regHealthy.SetHandlerProbe("openhands", func(ctx context.Context) error {
+		probeCalls++
+		return nil
+	})
+	st, _ = regHealthy.Get("openhands.analyze")
+	if !st.Available || st.Detail != "" {
+		t.Fatalf("expected available with healthy probe, got %+v", st)
+	}
+	if probeCalls == 0 {
+		t.Fatal("expected probe to run on cache refresh")
+	}
+
+	// Probe failing: unavailable with detail.
+	regShort := New(defs, 20*time.Millisecond)
+	regShort.SetHandlerProbe("openhands", func(ctx context.Context) error {
+		return errors.New("connection refused")
+	})
+	st, _ = regShort.Get("openhands.analyze")
+	if st.Available || !strings.Contains(st.Detail, "openhands unavailable:") || !strings.Contains(st.Detail, "connection refused") {
+		t.Fatalf("expected unavailable with probe error detail, got %+v", st)
+	}
+
+	// Disabled capability stays "disabled in config" even with a probe.
+	regDisabled := New([]config.CapabilityDef{
+		{Name: "openhands.analyze", Handler: "openhands", Enabled: false},
+	}, time.Minute)
+	regDisabled.SetHandlerProbe("openhands", func(ctx context.Context) error { return nil })
+	st, _ = regDisabled.Get("openhands.analyze")
+	if st.Available || st.Detail != "disabled in config" {
+		t.Fatalf("expected disabled capability to keep config detail, got %+v", st)
+	}
+
+	// Nil probe removes a previously registered probe (fail closed again).
+	reg.SetHandlerProbe("openhands", nil)
+	regNil := New(defs, time.Minute)
+	regNil.SetHandlerProbe("openhands", func(ctx context.Context) error { return nil })
+	regNil.SetHandlerProbe("openhands", nil)
+	st, _ = regNil.Get("openhands.analyze")
+	if st.Available || st.Detail != "openhands disabled in node.yaml" {
+		t.Fatalf("expected nil probe to fail closed, got %+v", st)
+	}
 }

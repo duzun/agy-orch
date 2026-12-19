@@ -20,6 +20,7 @@ import (
 	"github.com/duzun/agy-orch/internal/config"
 	"github.com/duzun/agy-orch/internal/mcp"
 	"github.com/duzun/agy-orch/internal/memory"
+	"github.com/duzun/agy-orch/internal/openhands"
 	"github.com/duzun/agy-orch/internal/peer"
 	"github.com/duzun/agy-orch/internal/policy"
 	"github.com/duzun/agy-orch/internal/registry"
@@ -131,6 +132,18 @@ func runServe(args []string) error {
 	server.ConfigurePolicy(pol, bundle)
 	reg := registry.New(bundle.Capabilities.Capabilities, 30*time.Second)
 	mgr := worker.New(bundle.Node, store, pol, reg)
+	// Optional OpenHands integration: only wired when openhands.enabled=true,
+	// so nodes without OpenHands have zero overhead and report openhands.*
+	// capabilities as available=false.
+	if bundle.Node.OpenHands.Enabled {
+		ohClient, err := openhands.NewClient(bundle.Node.OpenHands)
+		if err != nil {
+			return fmt.Errorf("init openhands client: %w", err)
+		}
+		mgr.SetOpenHandsClient(ohClient)
+		reg.SetHandlerProbe("openhands", ohClient.Probe)
+		log.Printf("openhands handler enabled (base_url=%s)", ohClient.BaseURL())
+	}
 	pc := peer.NewClient(bundle.Node.NodeID, bundle.SecretsDir, bundle.Peers.Peers)
 	rcWatchdog := remotecontrol.New(bundle.Node.RemoteControlWatchdog, func(actor, action, target string, details any) {
 		_ = store.AppendAudit(actor, action, target, details)

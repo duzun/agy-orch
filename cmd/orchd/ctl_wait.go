@@ -12,11 +12,13 @@ import (
 )
 
 // ctlWaitTerminalStatuses are task statuses considered terminal (done polling).
+// Must stay in sync with server.isTerminalTaskStatus.
 var ctlWaitTerminalStatuses = map[string]bool{
 	"completed": true,
 	"failed":    true,
 	"cancelled": true,
 	"rejected":  true,
+	"timed_out": true,
 }
 
 // runCtlWait polls GET /v1/tasks/<task_id> until a terminal status is reached,

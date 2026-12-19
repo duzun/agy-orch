@@ -114,7 +114,7 @@ func allTools() []toolDef {
 					"max_hops":        map[string]any{"type": "integer"},
 					"context": map[string]any{
 						"type":        "object",
-						"description": "Task context object. Supported keys for agy capabilities: workspace, prompt, conversation_id, project_id, mode, model, fallback_models",
+						"description": "Task context object. Supported keys for agy capabilities: workspace, prompt, conversation_id, project_id, mode, model, fallback_models. Supported keys for openhands capabilities: workspace, prompt, conversation_id (resume), agent_profile (name), agent_profile_id (uuid), worktree (bool), worktree_options (base, ref, branch_prefix), max_iterations, max_budget_per_run, runtime (local|docker), automation_id (openhands.automation)",
 					},
 					"constraints": map[string]any{"type": "object"},
 					"priority":    map[string]any{"type": "integer"},

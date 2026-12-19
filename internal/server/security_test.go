@@ -602,9 +602,9 @@ func TestP0WorkspaceAndConversationIsolation(t *testing.T) {
 
 func TestP0AllowedConversationsPerPeerSharing(t *testing.T) {
 	const (
-		sharedLocalConv   = "conv-shared-local-boss"
-		sharedCLIConv     = "conv-shared-cli-unpersisted"
-		privateLocalConv  = "conv-private-local"
+		sharedLocalConv  = "conv-shared-local-boss"
+		sharedCLIConv    = "conv-shared-cli-unpersisted"
+		privateLocalConv = "conv-private-local"
 	)
 
 	// Fake agy echoes the requested --conversation conversation_id if provided, else conv_worker_new.

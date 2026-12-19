@@ -499,3 +499,190 @@ coordinator_conversations:
 		}
 	}
 }
+
+func TestOpenHandsConfigDefaultsAndNormalization(t *testing.T) {
+	def := DefaultNodeConfig()
+	if def.OpenHands.Enabled {
+		t.Fatalf("expected openhands.enabled=false by default (strict opt-in)")
+	}
+	norm, err := def.OpenHands.Normalized()
+	if err != nil {
+		t.Fatalf("Normalized: %v", err)
+	}
+	if norm.BaseURL != "http://127.0.0.1:8000" {
+		t.Fatalf("expected default base_url http://127.0.0.1:8000, got %q", norm.BaseURL)
+	}
+	if norm.PollInterval != "3s" || norm.PollIntervalDuration() != 3*time.Second {
+		t.Fatalf("expected default poll_interval 3s, got %q", norm.PollInterval)
+	}
+	home, _ := os.UserHomeDir()
+	if want := filepath.Join(home, ".openhands", "agent-canvas", "api-key.txt"); norm.APIKeyFile != want {
+		t.Fatalf("expected default api_key_file %q, got %q", want, norm.APIKeyFile)
+	}
+	if norm.DefaultRuntime != "" {
+		t.Fatalf("expected empty default_runtime, got %q", norm.DefaultRuntime)
+	}
+
+	// ApprovalRequired must include openhands.implement and openhands.automation
+	// but NOT openhands.analyze (auto-dispatch per locked decision).
+	appSet := map[string]bool{}
+	for _, c := range def.ApprovalRequired {
+		appSet[c] = true
+	}
+	if !appSet["openhands.implement"] || !appSet["openhands.automation"] {
+		t.Fatalf("expected openhands.implement and openhands.automation in ApprovalRequired, got %v", def.ApprovalRequired)
+	}
+	if appSet["openhands.analyze"] {
+		t.Fatalf("openhands.analyze must be auto-dispatched (not in ApprovalRequired)")
+	}
+
+	caps := DefaultCapabilitiesConfig().Capabilities
+	byName := map[string]CapabilityDef{}
+	for _, c := range caps {
+		byName[c.Name] = c
+	}
+	analyze, ok := byName["openhands.analyze"]
+	if !ok || analyze.Handler != "openhands" || analyze.Mode != "analyze" || !analyze.ReadOnly || analyze.RequiresApproval || !analyze.Enabled {
+		t.Fatalf("unexpected openhands.analyze default: %+v", analyze)
+	}
+	impl, ok := byName["openhands.implement"]
+	if !ok || impl.Handler != "openhands" || impl.Mode != "implement" || impl.ReadOnly || !impl.RequiresApproval || !impl.Enabled {
+		t.Fatalf("unexpected openhands.implement default: %+v", impl)
+	}
+	auto, ok := byName["openhands.automation"]
+	if !ok || auto.Handler != "openhands" || auto.Mode != "automation" || auto.ReadOnly || !auto.RequiresApproval || !auto.Enabled {
+		t.Fatalf("unexpected openhands.automation default: %+v", auto)
+	}
+}
+
+func TestOpenHandsBaseURLValidation(t *testing.T) {
+	valid := []string{
+		"http://127.0.0.1:8000",
+		"http://localhost:8000/",
+		"http://[::1]:8000",
+		"https://openhands.example.com",
+		"https://openhands.example.com:8443",
+	}
+	for _, u := range valid {
+		if _, err := ValidateOpenHandsBaseURL(u); err != nil {
+			t.Fatalf("expected %q to be valid: %v", u, err)
+		}
+	}
+	invalid := []string{
+		"http://10.0.0.5:8000",            // non-loopback over http
+		"http://openhands.example.com",    // non-loopback over http
+		"ftp://127.0.0.1:8000",            // bad scheme
+		"http://user:pass@127.0.0.1:8000", // embedded userinfo
+		"http://127.0.0.1:8000?q=1",       // query
+		"http://127.0.0.1:8000#frag",      // fragment
+		"",
+		"http://",
+	}
+	for i, u := range invalid {
+		if _, err := ValidateOpenHandsBaseURL(u); err == nil {
+			t.Fatalf("expected %q (case %d) to be rejected", u, i)
+		}
+	}
+	// A loopback URL without an explicit port is valid.
+	if _, err := ValidateOpenHandsBaseURL("http://127.0.0.1"); err != nil {
+		t.Fatalf("expected http://127.0.0.1 to be valid: %v", err)
+	}
+}
+
+func TestOpenHandsPollIntervalAndRuntimeValidation(t *testing.T) {
+	if _, err := (OpenHandsConfig{PollInterval: "100ms"}).Normalized(); err == nil {
+		t.Fatalf("expected poll_interval below 500ms to be rejected")
+	}
+	if _, err := (OpenHandsConfig{PollInterval: "bogus"}).Normalized(); err == nil {
+		t.Fatalf("expected invalid poll_interval to be rejected")
+	}
+	if _, err := (OpenHandsConfig{PollInterval: "500ms"}).Normalized(); err != nil {
+		t.Fatalf("expected 500ms poll_interval to be accepted: %v", err)
+	}
+	if _, err := (OpenHandsConfig{DefaultRuntime: "kubernetes"}).Normalized(); err == nil {
+		t.Fatalf("expected invalid default_runtime to be rejected")
+	}
+	for _, rt := range []string{"", "local", "docker", "DOCKER"} {
+		got, err := (OpenHandsConfig{DefaultRuntime: rt}).Normalized()
+		if err != nil {
+			t.Fatalf("default_runtime %q: %v", rt, err)
+		}
+		if rt == "DOCKER" && got.DefaultRuntime != "docker" {
+			t.Fatalf("expected default_runtime to be lowercased, got %q", got.DefaultRuntime)
+		}
+	}
+	if d := (OpenHandsConfig{PollInterval: "bad"}).PollIntervalDuration(); d != 3*time.Second {
+		t.Fatalf("expected invalid PollIntervalDuration to fall back to 3s, got %v", d)
+	}
+	if d := (OpenHandsConfig{PollInterval: "10s"}).PollIntervalDuration(); d != 10*time.Second {
+		t.Fatalf("expected PollIntervalDuration=10s, got %v", d)
+	}
+}
+
+func TestOpenHandsLoadFromNodeYAML(t *testing.T) {
+	tmp := t.TempDir()
+	yamlOH := `node_id: node-a
+openhands:
+  enabled: true
+  base_url: http://localhost:8123/
+  api_key_file: ~/.openhands/test-key.txt
+  default_agent_profile: test-profile
+  poll_interval: 1s
+  default_max_iterations: 100
+  default_runtime: local
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlOH), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	oh := bundle.Node.OpenHands
+	if !oh.Enabled || oh.BaseURL != "http://localhost:8123" || oh.PollInterval != "1s" ||
+		oh.DefaultAgentProfile != "test-profile" || oh.DefaultMaxIterations != 100 || oh.DefaultRuntime != "local" {
+		t.Fatalf("unexpected normalized openhands config: %+v", oh)
+	}
+	home, _ := os.UserHomeDir()
+	if want := filepath.Join(home, ".openhands", "test-key.txt"); oh.APIKeyFile != want {
+		t.Fatalf("expected expanded api_key_file %q, got %q", want, oh.APIKeyFile)
+	}
+
+	// Invalid config must fail Load.
+	yamlBad := "node_id: node-a\nopenhands:\n  enabled: true\n  poll_interval: 10ms\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlBad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to reject invalid openhands.poll_interval")
+	}
+
+	yamlBadURL := "node_id: node-a\nopenhands:\n  enabled: true\n  base_url: http://192.0.2.10:8000\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlBadURL), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to reject non-loopback http base_url")
+	}
+
+	yamlInlineKey := "node_id: node-a\nopenhands:\n  enabled: true\n  api_key: super-secret-inline\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlInlineKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to reject inline openhands.api_key")
+	}
+
+	// Without an openhands block, enabled stays false.
+	yamlPlain := "node_id: node-a\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlPlain), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err = Load(tmp)
+	if err != nil {
+		t.Fatalf("Load plain: %v", err)
+	}
+	if bundle.Node.OpenHands.Enabled {
+		t.Fatalf("expected openhands.enabled=false without an openhands: block")
+	}
+}

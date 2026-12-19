@@ -1,13 +1,21 @@
 package registry
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/duzun/agy-orch/internal/config"
 )
+
+// HandlerProbeFunc checks live availability of a non-binary handler (e.g. an
+// OpenHands Agent Server health endpoint). It must be fast and side-effect free.
+type HandlerProbeFunc func(context.Context) error
+
+const handlerProbeTimeout = 2 * time.Second
 
 type CapabilityStatus struct {
 	config.CapabilityDef
@@ -21,6 +29,9 @@ type Registry struct {
 	ttl      time.Duration
 	cached   []CapabilityStatus
 	cachedAt time.Time
+
+	probeMu sync.RWMutex
+	probes  map[string]HandlerProbeFunc
 }
 
 func New(defs []config.CapabilityDef, ttl time.Duration) *Registry {
@@ -33,6 +44,33 @@ func New(defs []config.CapabilityDef, ttl time.Duration) *Registry {
 		defs: cp,
 		ttl:  ttl,
 	}
+}
+
+// SetHandlerProbe registers a live-availability probe for a capability handler
+// (e.g. "openhands"). Handlers with a probe fail closed: when no probe is
+// registered or the probe fails, the capability reports available=false.
+func (r *Registry) SetHandlerProbe(handler string, fn HandlerProbeFunc) {
+	handler = strings.TrimSpace(handler)
+	if handler == "" {
+		return
+	}
+	r.probeMu.Lock()
+	defer r.probeMu.Unlock()
+	if r.probes == nil {
+		r.probes = make(map[string]HandlerProbeFunc)
+	}
+	if fn == nil {
+		delete(r.probes, handler)
+		return
+	}
+	r.probes[handler] = fn
+}
+
+func (r *Registry) handlerProbe(handler string) (HandlerProbeFunc, bool) {
+	r.probeMu.RLock()
+	defer r.probeMu.RUnlock()
+	fn, ok := r.probes[handler]
+	return fn, ok
 }
 
 func (r *Registry) List() []CapabilityStatus {
@@ -54,6 +92,8 @@ func (r *Registry) List() []CapabilityStatus {
 	}
 
 	probed := make([]CapabilityStatus, 0, len(r.defs))
+	handlerProbeResults := make(map[string]error)
+	handlerProbeRan := make(map[string]bool)
 	for _, d := range r.defs {
 		st := CapabilityStatus{
 			CapabilityDef: d,
@@ -74,6 +114,26 @@ func (r *Registry) List() []CapabilityStatus {
 			if _, err := os.Stat(config.ExpandPath(d.ProbePath)); err != nil {
 				st.Available = false
 				st.Detail = "path not accessible: " + d.ProbePath
+			}
+		}
+		if st.Available && d.Handler == "openhands" {
+			// Fail closed: openhands capabilities are only available when a
+			// handler probe is registered (openhands.enabled) and healthy.
+			probe, hasProbe := r.handlerProbe(d.Handler)
+			if !hasProbe {
+				st.Available = false
+				st.Detail = "openhands disabled in node.yaml"
+			} else {
+				if !handlerProbeRan[d.Handler] {
+					probeCtx, cancel := context.WithTimeout(context.Background(), handlerProbeTimeout)
+					handlerProbeResults[d.Handler] = probe(probeCtx)
+					cancel()
+					handlerProbeRan[d.Handler] = true
+				}
+				if err := handlerProbeResults[d.Handler]; err != nil {
+					st.Available = false
+					st.Detail = "openhands unavailable: " + err.Error()
+				}
 			}
 		}
 		probed = append(probed, st)
