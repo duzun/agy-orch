@@ -59,11 +59,12 @@ type Manager struct {
 	exportCh chan struct{}
 	pushCh   chan struct{}
 
-	mu          sync.Mutex
-	peerOnline  map[string]bool
-	peerSyncing map[string]bool
-	runCtx      context.Context
-	doneCh      chan struct{}
+	mu           sync.Mutex
+	peerOnline   map[string]bool
+	peerSyncing  map[string]bool
+	peerSyncDone map[string]chan struct{}
+	runCtx       context.Context
+	doneCh       chan struct{}
 }
 
 // NewManager constructs a Manager around an opened Store.
@@ -79,15 +80,16 @@ func NewManager(store *Store, cfg config.MemoryConfig, transport PeerSyncTranspo
 		peersCopy = append(peersCopy, s)
 	}
 	return &Manager{
-		store:       store,
-		cfg:         cfg,
-		transport:   transport,
-		peerIDs:     peersCopy,
-		audit:       audit,
-		exportCh:    make(chan struct{}, 1),
-		pushCh:      make(chan struct{}, 1),
-		peerOnline:  make(map[string]bool, len(peersCopy)),
-		peerSyncing: make(map[string]bool, len(peersCopy)),
+		store:        store,
+		cfg:          cfg,
+		transport:    transport,
+		peerIDs:      peersCopy,
+		audit:        audit,
+		exportCh:     make(chan struct{}, 1),
+		pushCh:       make(chan struct{}, 1),
+		peerOnline:   make(map[string]bool, len(peersCopy)),
+		peerSyncing:  make(map[string]bool, len(peersCopy)),
+		peerSyncDone: make(map[string]chan struct{}, len(peersCopy)),
 	}
 }
 
@@ -402,18 +404,37 @@ func (m *Manager) SyncPeer(ctx context.Context, peerID string) PeerSyncResult {
 		return PeerSyncResult{PeerNode: peerID, Status: "error", Error: "peer sync transport not configured"}
 	}
 
-	// Coalesce concurrent sync attempts to the same peer.
+	// Serialize concurrent sync attempts to the same peer so explicit sync
+	// triggers wait for any in-flight background push and then recompute their
+	// own delta instead of silently returning a no-op "ok".
 	m.mu.Lock()
-	if m.peerSyncing[peerID] {
+	for m.peerSyncing[peerID] {
+		waitCh := m.peerSyncDone[peerID]
 		m.mu.Unlock()
-		return PeerSyncResult{PeerNode: peerID, Status: "ok"}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return PeerSyncResult{
+				PeerNode: peerID,
+				Status:   "error",
+				Error:    "sync in progress and caller context ended: " + ctx.Err().Error(),
+			}
+		}
+		m.mu.Lock()
 	}
+	doneCh := make(chan struct{})
 	m.peerSyncing[peerID] = true
+	if m.peerSyncDone == nil {
+		m.peerSyncDone = make(map[string]chan struct{})
+	}
+	m.peerSyncDone[peerID] = doneCh
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
 		delete(m.peerSyncing, peerID)
+		delete(m.peerSyncDone, peerID)
 		m.mu.Unlock()
+		close(doneCh)
 	}()
 
 	cursor, err := m.store.GetSyncPeer(ctx, peerID)
