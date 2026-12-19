@@ -204,8 +204,8 @@ func (m *Manager) buildOpenHandsStartRequest(ctxMap map[string]any, workspace, p
 		},
 		AgentProfileID: profileID,
 		Tags: map[string]string{
-			"orch_task_id": taskID,
-			"orch_node":    m.cfg.NodeID,
+			"orchtaskid": taskID,
+			"orchnode":   m.cfg.NodeID,
 		},
 		StuckDetection: boolPtr(true),
 	}

@@ -233,8 +233,8 @@ func TestOpenHandsHappyPath(t *testing.T) {
 		t.Fatalf("expected exactly one conversation start, got %d", len(env.srv.startReqs))
 	}
 	tags, _ := env.srv.startReqs[0]["tags"].(map[string]any)
-	if tags == nil || tags["orch_task_id"] != "tsk_oh_test" {
-		t.Fatalf("expected orch_task_id tag, got %v", env.srv.startReqs[0]["tags"])
+	if tags == nil || tags["orchtaskid"] != "tsk_oh_test" || tags["orchnode"] != "node-a" {
+		t.Fatalf("expected orchtaskid/orchnode tags, got %v", env.srv.startReqs[0]["tags"])
 	}
 }
 
