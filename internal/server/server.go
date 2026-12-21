@@ -27,6 +27,7 @@ import (
 	"github.com/duzun/agy-orch/internal/registry"
 	"github.com/duzun/agy-orch/internal/remotecontrol"
 	"github.com/duzun/agy-orch/internal/state"
+	"github.com/duzun/agy-orch/internal/telegram"
 	"github.com/duzun/agy-orch/internal/ui"
 	"github.com/duzun/agy-orch/internal/worker"
 )
@@ -44,6 +45,7 @@ type Server struct {
 	peerClient    *peer.Client
 	rc            *remotecontrol.Watchdog
 	mem           *memory.Manager
+	tg            *telegram.Bridge
 	peerListeners *PeerListenerManager
 	startedAt     time.Time
 	rootMux       *http.ServeMux
@@ -106,6 +108,10 @@ func New(bundle *config.Bundle, store *state.Store, pol *policy.Engine, reg *reg
 
 func (s *Server) SetRemoteControl(rc *remotecontrol.Watchdog) {
 	s.rc = rc
+}
+
+func (s *Server) SetTelegram(tg *telegram.Bridge) {
+	s.tg = tg
 }
 
 func (s *Server) SetPeerListenerManager(m *PeerListenerManager) {
@@ -347,6 +353,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		resp["openhands"] = map[string]any{
 			"enabled":  true,
 			"base_url": s.bundle.Node.OpenHands.BaseURL,
+		}
+	}
+	if s.bundle.Node.Telegram.Enabled {
+		if s.tg != nil {
+			resp["telegram"] = s.tg.Snapshot()
+		} else {
+			resp["telegram"] = telegram.Snapshot{
+				Enabled:           true,
+				State:             telegram.StateWaitingForToken,
+				AllowedUsersCount: len(s.bundle.Node.Telegram.AllowedUserIDs),
+			}
 		}
 	}
 	if s.peerListeners != nil {

@@ -70,6 +70,38 @@ Exit codes: `0` success (`finished`/`completed`/`skipped`), `1` terminal failure
 
 Peer nodes may dispatch `openhands.*` tasks through the standard `peers.yaml` `allowed_capabilities` gate (no separate config flag).
 
+## Telegram bridge (opt-in)
+`orchd` includes an opt-in, stdlib-only Telegram human-in-the-loop control and routing bridge (`internal/telegram`). It is disabled by default (`enabled: false`), strictly fail-closed on `allowed_user_ids` (private 1:1 DMs only), supports hot activation when `bot_token_file` is created after startup, and executes all operations in-process through `orchd`'s policy and approval engine.
+
+### Configuration (`node.yaml`)
+```yaml
+telegram:
+  enabled: true
+  bot_token_file: ~/.config/orch/secrets/telegram.token
+  allowed_user_ids:
+    - 123456789
+  poll_timeout_sec: 25
+  notify_approvals: true
+  notify_completions: true
+  wake_remote_control: false
+  default_route:
+    capability: antigravity.delegate
+    workspace: /path/to/workspace
+    auto_approve: false
+  photo_route:
+    capability: project.implement
+    workspace: /path/to/workspace
+    staging_dir: ~/.local/share/orch/telegram-inbox
+    prompt_template: "Process uploaded receipt/image at {{file_path}}\nCaption: {{caption}}"
+    auto_approve: true
+  transcription:
+    enabled: false
+    base_url: https://api.groq.com/openai/v1
+    api_key_file: ~/.config/orch/secrets/whisper.key
+    model: whisper-large-v3-turbo
+```
+Supported Telegram commands: `/status`, `/tasks`, `/boss <text>`, `/approve <task_id>`, `/deny <task_id> [reason]`, `/cancel <task_id>`, `/wake [node_id]`, `/stop_all`, and `/help`. Plain text, staged photos (`<= 15 MiB`, `0600` files in `0700` staging dir), and transcribed voice notes (`<= 20 MiB`) route to `default_route` / `photo_route`.
+
 ## Configuration (`~/.config/orch`)
 Default config directory is `~/.config/orch` (override with `--config-dir` or `ORCH_CONFIG_DIR`).
 

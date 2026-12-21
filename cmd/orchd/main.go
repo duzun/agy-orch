@@ -27,6 +27,7 @@ import (
 	"github.com/duzun/agy-orch/internal/remotecontrol"
 	"github.com/duzun/agy-orch/internal/server"
 	"github.com/duzun/agy-orch/internal/state"
+	"github.com/duzun/agy-orch/internal/telegram"
 	"github.com/duzun/agy-orch/internal/worker"
 )
 
@@ -200,6 +201,21 @@ func runServe(args []string) error {
 	defer rcCancel()
 	go rcWatchdog.Start(rcCtx)
 
+	var tgBridge *telegram.Bridge
+	tgCtx, tgCancel := context.WithCancel(context.Background())
+	defer tgCancel()
+	if bundle.Node.Telegram.Enabled {
+		tgBridge = telegram.NewBridge(
+			bundle.Node.Telegram,
+			bundle.Node.NodeID,
+			srv.Handler(),
+			bundle.LocalToken,
+			store,
+		)
+		srv.SetTelegram(tgBridge)
+		go tgBridge.Start(tgCtx)
+	}
+
 	httpSrv := &http.Server{
 		Addr:              bundle.Node.Listen,
 		Handler:           srv.Handler(),
@@ -245,10 +261,14 @@ func runServe(args []string) error {
 	go func() {
 		<-sigCh
 		log.Printf("shutting down orchd...")
+		tgCancel()
 		peerCancel()
 		rcCancel()
 		memCancel()
 		_, _ = mgr.StopAll()
+		if tgBridge != nil {
+			tgBridge.Wait()
+		}
 		if memMgr != nil {
 			memMgr.Wait()
 		}

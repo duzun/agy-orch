@@ -417,6 +417,7 @@ type NodeConfig struct {
 	RemoteControlWatchdog    RemoteControlWatchdogConfig `yaml:"remote_control_watchdog,omitempty" json:"remote_control_watchdog,omitempty"`
 	Memory                   MemoryConfig                `yaml:"memory,omitempty" json:"memory,omitempty"`
 	OpenHands                OpenHandsConfig             `yaml:"openhands,omitempty" json:"openhands,omitempty"`
+	Telegram                 TelegramConfig              `yaml:"telegram,omitempty" json:"telegram,omitempty"`
 }
 
 // OpenHandsConfig opts a node into the OpenHands Agent Server handler.
@@ -551,6 +552,211 @@ func ValidateOpenHandsBaseURL(raw string) (string, error) {
 		}
 	}
 	return trimmed, nil
+}
+
+// TelegramRouteConfig configures how incoming Telegram text, voice, or photo
+// messages are submitted as local orchd tasks.
+type TelegramRouteConfig struct {
+	Capability     string `yaml:"capability,omitempty" json:"capability,omitempty"`
+	ConversationID string `yaml:"conversation_id,omitempty" json:"conversation_id,omitempty"`
+	ProjectID      string `yaml:"project_id,omitempty" json:"project_id,omitempty"`
+	Workspace      string `yaml:"workspace,omitempty" json:"workspace,omitempty"`
+	Model          string `yaml:"model,omitempty" json:"model,omitempty"`
+	AutoApprove    bool   `yaml:"auto_approve,omitempty" json:"auto_approve,omitempty"`
+	StagingDir     string `yaml:"staging_dir,omitempty" json:"staging_dir,omitempty"`         // used for photo_route
+	PromptTemplate string `yaml:"prompt_template,omitempty" json:"prompt_template,omitempty"` // supports {{file_path}}, {{caption}}, {{transcript}}
+}
+
+// TelegramTranscriptionConfig configures optional OpenAI/Groq-compatible
+// Whisper voice-note transcription for Telegram voice/audio messages.
+type TelegramTranscriptionConfig struct {
+	Enabled      bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	BaseURL      string `yaml:"base_url,omitempty" json:"base_url,omitempty"`         // default "https://api.groq.com/openai/v1"
+	APIKeyFile   string `yaml:"api_key_file,omitempty" json:"api_key_file,omitempty"` // expands ~/
+	InlineAPIKey string `yaml:"api_key,omitempty" json:"-"`
+	Model        string `yaml:"model,omitempty" json:"model,omitempty"`       // default "whisper-large-v3-turbo"
+	Language     string `yaml:"language,omitempty" json:"language,omitempty"` // optional ISO-639-1 hint
+}
+
+// TelegramConfig configures the opt-in Telegram human-in-the-loop control and
+// task-routing bridge. Strictly fail-closed on AllowedUserIDs when enabled.
+type TelegramConfig struct {
+	Enabled           bool                        `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	APIBaseURL        string                      `yaml:"api_base_url,omitempty" json:"api_base_url,omitempty"`     // default "https://api.telegram.org"
+	BotTokenFile      string                      `yaml:"bot_token_file,omitempty" json:"bot_token_file,omitempty"` // default "~/.config/orch/secrets/telegram.token", expands ~/
+	InlineBotToken    string                      `yaml:"bot_token,omitempty" json:"-"`
+	AllowedUserIDs    []int64                     `yaml:"allowed_user_ids,omitempty" json:"allowed_user_ids,omitempty"` // fail-closed!
+	PollTimeoutSec    int                         `yaml:"poll_timeout_sec,omitempty" json:"poll_timeout_sec,omitempty"` // default 25
+	NotifyApprovals   *bool                       `yaml:"notify_approvals,omitempty" json:"notify_approvals,omitempty"`
+	NotifyCompletions *bool                       `yaml:"notify_completions,omitempty" json:"notify_completions,omitempty"`
+	WakeRemoteControl bool                        `yaml:"wake_remote_control,omitempty" json:"wake_remote_control,omitempty"`
+	DefaultRoute      TelegramRouteConfig         `yaml:"default_route,omitempty" json:"default_route,omitempty"`
+	PhotoRoute        TelegramRouteConfig         `yaml:"photo_route,omitempty" json:"photo_route,omitempty"`
+	Transcription     TelegramTranscriptionConfig `yaml:"transcription,omitempty" json:"transcription,omitempty"`
+}
+
+const (
+	defaultTelegramAPIBaseURL      = "https://api.telegram.org"
+	defaultTelegramBotTokenFile    = "~/.config/orch/secrets/telegram.token"
+	defaultTelegramPhotoStagingDir = "~/.local/share/orch/telegram-inbox"
+	defaultTelegramPollTimeoutSec  = 25
+	defaultTelegramTranscribeURL   = "https://api.groq.com/openai/v1"
+	defaultTelegramTranscribeModel = "whisper-large-v3-turbo"
+)
+
+// DefaultTelegramConfig returns the disabled-by-default Telegram bridge config.
+func DefaultTelegramConfig() TelegramConfig {
+	return TelegramConfig{Enabled: false}
+}
+
+// ShouldNotifyApprovals reports whether awaiting_approval push notifications are enabled.
+func (c TelegramConfig) ShouldNotifyApprovals() bool {
+	if c.NotifyApprovals == nil {
+		return true
+	}
+	return *c.NotifyApprovals
+}
+
+// ShouldNotifyCompletions reports whether terminal task outcome notifications are enabled globally.
+func (c TelegramConfig) ShouldNotifyCompletions() bool {
+	if c.NotifyCompletions == nil {
+		return true
+	}
+	return *c.NotifyCompletions
+}
+
+func normalizeTelegramRoute(r TelegramRouteConfig, routeName string) (TelegramRouteConfig, error) {
+	out := r
+	out.Capability = strings.TrimSpace(out.Capability)
+	out.ConversationID = strings.TrimSpace(out.ConversationID)
+	if out.ConversationID != "" {
+		if strings.ContainsRune(out.ConversationID, 0) || strings.Contains(out.ConversationID, "..") || strings.ContainsAny(out.ConversationID, "/\\,") {
+			return out, fmt.Errorf("invalid telegram.%s.conversation_id %q", routeName, r.ConversationID)
+		}
+	}
+	out.ProjectID = strings.TrimSpace(out.ProjectID)
+	out.Workspace = strings.TrimSpace(out.Workspace)
+	if out.Workspace != "" {
+		out.Workspace = ExpandPath(out.Workspace)
+	}
+	out.Model = strings.TrimSpace(out.Model)
+	out.StagingDir = strings.TrimSpace(out.StagingDir)
+	if out.StagingDir != "" {
+		out.StagingDir = ExpandPath(out.StagingDir)
+	}
+	out.PromptTemplate = strings.TrimSpace(out.PromptTemplate)
+	return out, nil
+}
+
+// ValidateTelegramBaseURL enforces https:// for remote endpoints while allowing
+// http:// on loopback hosts for unit tests (httptest.NewServer).
+func ValidateTelegramBaseURL(raw string) (string, error) {
+	base, err := ValidateOpenHandsBaseURL(raw)
+	if err != nil {
+		return "", err
+	}
+	return base, nil
+}
+
+// Normalized applies defaults, expands ~/ paths, and validates fail-closed Telegram settings.
+func (c TelegramConfig) Normalized() (TelegramConfig, error) {
+	out := c
+	if strings.TrimSpace(out.InlineBotToken) != "" {
+		out.InlineBotToken = ""
+		return out, fmt.Errorf("telegram.bot_token inline secrets are forbidden; use telegram.bot_token_file")
+	}
+	if strings.TrimSpace(out.Transcription.InlineAPIKey) != "" {
+		out.Transcription.InlineAPIKey = ""
+		return out, fmt.Errorf("telegram.transcription.api_key inline secrets are forbidden; use telegram.transcription.api_key_file")
+	}
+
+	out.APIBaseURL = strings.TrimSpace(out.APIBaseURL)
+	if out.APIBaseURL == "" {
+		out.APIBaseURL = defaultTelegramAPIBaseURL
+	}
+	apiBase, err := ValidateTelegramBaseURL(out.APIBaseURL)
+	if err != nil {
+		return out, fmt.Errorf("invalid telegram.api_base_url: %w", err)
+	}
+	out.APIBaseURL = apiBase
+
+	out.BotTokenFile = strings.TrimSpace(out.BotTokenFile)
+	if out.BotTokenFile == "" {
+		out.BotTokenFile = ExpandPath(defaultTelegramBotTokenFile)
+	} else {
+		out.BotTokenFile = ExpandPath(out.BotTokenFile)
+	}
+
+	if out.PollTimeoutSec < 0 {
+		return out, fmt.Errorf("invalid telegram.poll_timeout_sec %d: must be >= 0", out.PollTimeoutSec)
+	}
+	if out.PollTimeoutSec == 0 {
+		out.PollTimeoutSec = defaultTelegramPollTimeoutSec
+	} else if out.PollTimeoutSec > 60 {
+		out.PollTimeoutSec = 60
+	}
+
+	if out.NotifyApprovals == nil {
+		out.NotifyApprovals = boolPtr(true)
+	}
+	if out.NotifyCompletions == nil {
+		out.NotifyCompletions = boolPtr(true)
+	}
+
+	if len(out.AllowedUserIDs) > 0 {
+		seen := make(map[int64]bool, len(out.AllowedUserIDs))
+		cleanIDs := make([]int64, 0, len(out.AllowedUserIDs))
+		for _, id := range out.AllowedUserIDs {
+			if id <= 0 {
+				return out, fmt.Errorf("invalid telegram.allowed_user_ids entry %d: must be positive", id)
+			}
+			if !seen[id] {
+				seen[id] = true
+				cleanIDs = append(cleanIDs, id)
+			}
+		}
+		out.AllowedUserIDs = cleanIDs
+	}
+	if out.Enabled && len(out.AllowedUserIDs) == 0 {
+		return out, fmt.Errorf("telegram.allowed_user_ids must not be empty when telegram.enabled is true")
+	}
+
+	defRoute, err := normalizeTelegramRoute(out.DefaultRoute, "default_route")
+	if err != nil {
+		return out, err
+	}
+	out.DefaultRoute = defRoute
+
+	photoRoute, err := normalizeTelegramRoute(out.PhotoRoute, "photo_route")
+	if err != nil {
+		return out, err
+	}
+	if photoRoute.StagingDir == "" {
+		photoRoute.StagingDir = ExpandPath(defaultTelegramPhotoStagingDir)
+	}
+	out.PhotoRoute = photoRoute
+
+	out.Transcription.BaseURL = strings.TrimSpace(out.Transcription.BaseURL)
+	if out.Transcription.BaseURL == "" {
+		out.Transcription.BaseURL = defaultTelegramTranscribeURL
+	}
+	trBase, err := ValidateTelegramBaseURL(out.Transcription.BaseURL)
+	if err != nil {
+		return out, fmt.Errorf("invalid telegram.transcription.base_url: %w", err)
+	}
+	out.Transcription.BaseURL = trBase
+
+	out.Transcription.APIKeyFile = strings.TrimSpace(out.Transcription.APIKeyFile)
+	if out.Transcription.APIKeyFile != "" {
+		out.Transcription.APIKeyFile = ExpandPath(out.Transcription.APIKeyFile)
+	}
+	out.Transcription.Model = strings.TrimSpace(out.Transcription.Model)
+	if out.Transcription.Model == "" {
+		out.Transcription.Model = defaultTelegramTranscribeModel
+	}
+	out.Transcription.Language = strings.TrimSpace(out.Transcription.Language)
+
+	return out, nil
 }
 
 // IsCoordinatorConversation reports whether convID is explicitly opt-in allowlisted
@@ -818,6 +1024,7 @@ func DefaultNodeConfig() NodeConfig {
 		RemoteControlWatchdog: DefaultRemoteControlWatchdogConfig(),
 		Memory:                DefaultMemoryConfig(defaultHomeJoin(".local", "share", "orch")),
 		OpenHands:             DefaultOpenHandsConfig(),
+		Telegram:              DefaultTelegramConfig(),
 	}
 }
 
@@ -1013,6 +1220,11 @@ func Load(configDir string) (*Bundle, error) {
 		return nil, fmt.Errorf("load node.yaml: %w", err)
 	}
 	node.OpenHands = ohCfg
+	tgCfg, err := node.Telegram.Normalized()
+	if err != nil {
+		return nil, fmt.Errorf("load node.yaml: %w", err)
+	}
+	node.Telegram = tgCfg
 	if len(node.CoordinatorConversations) > 0 {
 		seen := make(map[string]bool, len(node.CoordinatorConversations))
 		clean := make([]string, 0, len(node.CoordinatorConversations))

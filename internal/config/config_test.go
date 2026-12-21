@@ -686,3 +686,147 @@ openhands:
 		t.Fatalf("expected openhands.enabled=false without an openhands: block")
 	}
 }
+
+func TestTelegramConfigDefaultsExpansionAndFailClosedValidation(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+
+	def := DefaultNodeConfig()
+	if def.Telegram.Enabled {
+		t.Fatalf("expected telegram.enabled=false by default (strict opt-in)")
+	}
+	normDef, err := def.Telegram.Normalized()
+	if err != nil {
+		t.Fatalf("default Telegram.Normalized: %v", err)
+	}
+	if normDef.APIBaseURL != "https://api.telegram.org" {
+		t.Fatalf("unexpected default api_base_url: %q", normDef.APIBaseURL)
+	}
+	if want := filepath.Join(home, ".config", "orch", "secrets", "telegram.token"); normDef.BotTokenFile != want {
+		t.Fatalf("expected default bot_token_file %q, got %q", want, normDef.BotTokenFile)
+	}
+	if want := filepath.Join(home, ".local", "share", "orch", "telegram-inbox"); normDef.PhotoRoute.StagingDir != want {
+		t.Fatalf("expected default photo_route.staging_dir %q, got %q", want, normDef.PhotoRoute.StagingDir)
+	}
+	if normDef.PollTimeoutSec != 25 || !normDef.ShouldNotifyApprovals() || !normDef.ShouldNotifyCompletions() {
+		t.Fatalf("unexpected default poll/notify flags: %+v", normDef)
+	}
+	if normDef.Transcription.BaseURL != "https://api.groq.com/openai/v1" || normDef.Transcription.Model != "whisper-large-v3-turbo" {
+		t.Fatalf("unexpected default transcription config: %+v", normDef.Transcription)
+	}
+
+	tmp := t.TempDir()
+
+	// 1. Fail-closed: enabled: true with empty allowed_user_ids must fail Load.
+	yamlEmptyUsers := `node_id: node-a
+telegram:
+  enabled: true
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlEmptyUsers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to fail when telegram.enabled=true and allowed_user_ids is empty")
+	}
+
+	// 2. Negative or zero user IDs must fail Load.
+	for _, badID := range []string{"0", "-42"} {
+		yamlBadID := "node_id: node-a\ntelegram:\n  enabled: true\n  allowed_user_ids:\n    - " + badID + "\n"
+		if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlBadID), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(tmp); err == nil {
+			t.Fatalf("expected Load to reject non-positive allowed_user_ids entry %s", badID)
+		}
+	}
+
+	// 3. Inline secrets (bot_token or transcription.api_key) must fail Load.
+	for _, badSecretYAML := range []string{
+		"node_id: node-a\ntelegram:\n  enabled: true\n  allowed_user_ids: [123456789]\n  bot_token: inline-secret\n",
+		"node_id: node-a\ntelegram:\n  enabled: true\n  allowed_user_ids: [123456789]\n  transcription:\n    api_key: inline-secret\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(badSecretYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(tmp); err == nil {
+			t.Fatalf("expected Load to reject inline secret YAML:\n%s", badSecretYAML)
+		}
+	}
+
+	// 4. Non-loopback http:// api_base_url must fail Load; loopback http:// (httptest) is allowed.
+	yamlRemoteHTTP := "node_id: node-a\ntelegram:\n  enabled: true\n  allowed_user_ids: [123456789]\n  api_base_url: http://198.51.100.10:8080\n"
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlRemoteHTTP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(tmp); err == nil {
+		t.Fatalf("expected Load to reject non-loopback http telegram.api_base_url")
+	}
+
+	// 5. Full valid config expands ~/ paths, deduplicates allowed_user_ids, and preserves explicit flags.
+	yamlValid := `node_id: node-a
+telegram:
+  enabled: true
+  api_base_url: http://127.0.0.1:19000/
+  bot_token_file: ~/custom/secrets/tg.token
+  allowed_user_ids:
+    - 123456789
+    - 123456789
+    - 987654321
+  poll_timeout_sec: 15
+  notify_approvals: true
+  notify_completions: false
+  wake_remote_control: true
+  default_route:
+    capability: antigravity.delegate
+    workspace: ~/Projects/demo
+    conversation_id: conv-demo-1
+    model: gemini-4-carbon-medium
+    auto_approve: true
+  photo_route:
+    capability: project.implement
+    workspace: ~/Projects/receipts
+    staging_dir: ~/custom/tg-inbox
+    prompt_template: "Receipt {{file_path}} ({{caption}})"
+    auto_approve: true
+  transcription:
+    enabled: true
+    base_url: http://127.0.0.1:19001/v1/
+    api_key_file: ~/custom/secrets/whisper.key
+    model: whisper-large-v3-turbo
+    language: en
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlValid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load valid telegram config: %v", err)
+	}
+	tg := bundle.Node.Telegram
+	if !tg.Enabled || tg.APIBaseURL != "http://127.0.0.1:19000" || tg.PollTimeoutSec != 15 || !tg.WakeRemoteControl {
+		t.Fatalf("unexpected normalized telegram config: %+v", tg)
+	}
+	if !tg.ShouldNotifyApprovals() || tg.ShouldNotifyCompletions() {
+		t.Fatalf("unexpected notify flags: approvals=%v completions=%v", tg.ShouldNotifyApprovals(), tg.ShouldNotifyCompletions())
+	}
+	if len(tg.AllowedUserIDs) != 2 || tg.AllowedUserIDs[0] != 123456789 || tg.AllowedUserIDs[1] != 987654321 {
+		t.Fatalf("unexpected deduplicated allowed_user_ids: %v", tg.AllowedUserIDs)
+	}
+	if want := filepath.Join(home, "custom", "secrets", "tg.token"); tg.BotTokenFile != want {
+		t.Fatalf("expected expanded bot_token_file %q, got %q", want, tg.BotTokenFile)
+	}
+	if want := filepath.Join(home, "Projects", "demo"); tg.DefaultRoute.Workspace != want {
+		t.Fatalf("expected expanded default_route.workspace %q, got %q", want, tg.DefaultRoute.Workspace)
+	}
+	if want := filepath.Join(home, "custom", "tg-inbox"); tg.PhotoRoute.StagingDir != want {
+		t.Fatalf("expected expanded photo_route.staging_dir %q, got %q", want, tg.PhotoRoute.StagingDir)
+	}
+	if want := filepath.Join(home, "custom", "secrets", "whisper.key"); tg.Transcription.APIKeyFile != want {
+		t.Fatalf("expected expanded transcription.api_key_file %q, got %q", want, tg.Transcription.APIKeyFile)
+	}
+	if tg.Transcription.BaseURL != "http://127.0.0.1:19001/v1" || tg.Transcription.Language != "en" {
+		t.Fatalf("unexpected transcription settings: %+v", tg.Transcription)
+	}
+}
