@@ -244,6 +244,73 @@ func TestAuthorizeConversationAllowlistAndOwnership(t *testing.T) {
 	}
 }
 
+func TestAuthorizeConversationCoordinatorConversations(t *testing.T) {
+	eng := New("node-a", 4, nil, nil, nil)
+	eng.SetCoordinatorConversations([]string{"  conv-coord-boss  ", "", "   "})
+	if !eng.IsCoordinatorConversation("conv-coord-boss") || !eng.IsCoordinatorConversation(" conv-coord-boss ") {
+		t.Fatalf("expected trimmed coordinator conversation ID to match")
+	}
+	if eng.IsCoordinatorConversation("conv-peer-private") || eng.IsCoordinatorConversation("") {
+		t.Fatalf("expected non-coordinator or empty ID not to match")
+	}
+
+	eng.SetPeerPolicies(map[string]PeerPolicy{
+		"peer-a": {
+			Enabled: true,
+			AllowedConversations: map[string]bool{
+				"conv-coord-boss":   true,
+				"conv-peer-private": true,
+			},
+		},
+		"peer-c": {
+			Enabled: true,
+		},
+		"peer-disabled": {
+			Enabled:              false,
+			AllowedConversations: map[string]bool{"conv-coord-boss": true},
+		},
+	})
+
+	peerA := PeerPrincipal("peer-a")
+	peerC := PeerPrincipal("peer-c")
+	peerDisabled := PeerPrincipal("peer-disabled")
+
+	// Allowlisted peer succeeds on a CoordinatorConversations ID even if legacy sessionOwner == "peer:peer-b"
+	if err := eng.AuthorizeConversation(peerA, "conv-coord-boss", "/ws", "peer:peer-b", "/ws", true); err != nil {
+		t.Fatalf("expected allowlisted peer-a to succeed on coordinator conversation with legacy peer owner, got %v", err)
+	}
+	// Allowlisted peer also succeeds when coordinator conversation is unpersisted or local
+	if err := eng.AuthorizeConversation(peerA, "conv-coord-boss", "/ws", "", "", false); err != nil {
+		t.Fatalf("expected allowlisted peer-a to succeed on unpersisted coordinator conversation, got %v", err)
+	}
+	if err := eng.AuthorizeConversation(peerA, "conv-coord-boss", "/ws", "local", "/ws", true); err != nil {
+		t.Fatalf("expected allowlisted peer-a to succeed on local coordinator conversation, got %v", err)
+	}
+
+	// Non-allowlisted peer remains rejected on coordinator conversation
+	if err := eng.AuthorizeConversation(peerC, "conv-coord-boss", "/ws", "local", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for non-allowlisted peer-c, got %v", err)
+	}
+	if err := eng.AuthorizeConversation(peerC, "conv-coord-boss", "/ws", "peer:peer-b", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for non-allowlisted peer-c on legacy peer-b coordinator row, got %v", err)
+	}
+
+	// Disabled peer remains rejected even if listed in AllowedConversations
+	if err := eng.AuthorizeConversation(peerDisabled, "conv-coord-boss", "/ws", "local", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for disabled peer on coordinator conversation, got %v", err)
+	}
+
+	// Workspace mismatch remains rejected BEFORE coordinator allowlist permit
+	if err := eng.AuthorizeConversation(peerA, "conv-coord-boss", "/other-ws", "peer:peer-b", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden on workspace mismatch for coordinator conversation, got %v", err)
+	}
+
+	// Non-coordinator peer-owned session remains strictly rejected even if listed in peer-a's AllowedConversations
+	if err := eng.AuthorizeConversation(peerA, "conv-peer-private", "/ws", "peer:peer-b", "/ws", true); !errors.Is(err, ErrConversationForbidden) {
+		t.Fatalf("expected ErrConversationForbidden for non-coordinator peer-owned session, got %v", err)
+	}
+}
+
 func TestValidateConversationChainGuards(t *testing.T) {
 	eng := New("node-a", 3, nil, nil, nil)
 

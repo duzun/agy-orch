@@ -885,6 +885,7 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 		}
 	}
 
+	isCoordinator := convArg != "" && m.cfg.IsCoordinatorConversation(convArg)
 	sessionOwnerPrincipal := caller.CanonicalID()
 	if convArg != "" {
 		if err := policy.ValidateConversationIDFormat(convArg); err != nil {
@@ -903,16 +904,16 @@ func (m *Manager) startAgyAsync(task *state.Task, capDef registry.CapabilityStat
 				_ = m.store.SetTaskResult(task.TaskID, "failed", nil, authErr.Error())
 				return authErr
 			}
-			// Preserve "local" ownership when a peer targets an allowlisted local conversation
-			// (including local CLI conversations not yet recorded in orchd's sessions table),
-			// so revoking allowed_conversations immediately revokes peer access.
-			if m.policy.IsConversationAllowlisted(caller, convArg) && (!sessExists || sessOwner == "" || sessOwner == "local") {
+			// Preserve "local" ownership when a peer targets a coordinator conversation or an
+			// allowlisted local conversation (including local CLI conversations not yet recorded
+			// in orchd's sessions table), so revoking allowed_conversations immediately revokes
+			// peer access.
+			if isCoordinator || (m.policy.IsConversationAllowlisted(caller, convArg) && (!sessExists || sessOwner == "" || sessOwner == "local")) {
 				sessionOwnerPrincipal = "local"
 			}
 		}
 	}
 
-	isCoordinator := convArg != "" && m.cfg.IsCoordinatorConversation(convArg)
 	var nextChain []string
 	var nextDepth int
 	if isCoordinator {

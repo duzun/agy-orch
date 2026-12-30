@@ -60,6 +60,7 @@ func (m *Manager) startOpenHandsConversation(task *state.Task, capDef registry.C
 	}
 
 	convArg := strings.TrimSpace(strFromMap(ctxMap, "conversation_id", "conversation"))
+	isCoordinator := convArg != "" && m.cfg.IsCoordinatorConversation(convArg)
 	ownerPrincipal := caller.CanonicalID()
 	if convArg != "" {
 		if err := policy.ValidateConversationIDFormat(convArg); err != nil {
@@ -76,9 +77,9 @@ func (m *Manager) startOpenHandsConversation(task *state.Task, capDef registry.C
 			if authErr := m.policy.AuthorizeConversation(caller, convArg, workspace, sessOwner, sessWS, sessExists); authErr != nil {
 				return fail(authErr)
 			}
-			// Preserve "local" ownership when a peer targets an allowlisted local
-			// conversation, mirroring the agy runner.
-			if m.policy.IsConversationAllowlisted(caller, convArg) && (!sessExists || sessOwner == "" || sessOwner == "local") {
+			// Preserve "local" ownership when a peer targets a coordinator conversation or an
+			// allowlisted local conversation, mirroring the agy runner.
+			if isCoordinator || (m.policy.IsConversationAllowlisted(caller, convArg) && (!sessExists || sessOwner == "" || sessOwner == "local")) {
 				ownerPrincipal = "local"
 			}
 		}

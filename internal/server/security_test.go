@@ -1281,3 +1281,179 @@ func jsonNumberToString(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestCoordinatorConversationLegacySelfHealAndPeerAuthz(t *testing.T) {
+	const (
+		legacyCoordConv     = "conv-coord-legacy-boss"
+		freshCoordConv      = "conv-coord-fresh-boss"
+		privateNonCoordConv = "conv-peer-b-private"
+	)
+
+	fakeAgyScript := `#!/bin/sh
+CONV="conv_worker_new"
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--conversation" ]; then
+    CONV="$arg"
+    PREV=""
+    continue
+  fi
+  if [ "$arg" = "--conversation" ]; then
+    PREV="--conversation"
+  fi
+done
+echo "{\"type\":\"result\",\"status\":\"SUCCESS\",\"conversation_id\":\"$CONV\",\"text\":\"ok\"}"
+`
+
+	h := setupP0Harness(t, fakeAgyScript, func(b *config.Bundle) {
+		ws := filepath.Join(b.Node.AllowedPaths[0], "peer-a-ws")
+		b.Node.CoordinatorConversations = []string{legacyCoordConv, freshCoordConv}
+		b.Peers.Peers[0].AllowedPaths = []string{ws}
+		b.Peers.Peers[0].AllowedConversations = []string{legacyCoordConv, freshCoordConv, privateNonCoordConv}
+		// peer-b (index 1) and peer-c (index 2) have NO allowed_conversations
+
+		// Pre-seed SQLite DB before server.New runs so startup self-heal is exercised end-to-end.
+		preStore, err := state.Open(b.Node.StateDB)
+		if err != nil {
+			t.Fatalf("pre-open state db: %v", err)
+		}
+		if err := preStore.UpsertSession(state.Session{
+			ConversationID: legacyCoordConv,
+			NodeID:         b.Node.NodeID,
+			Workspace:      ws,
+			Status:         "completed",
+			OwnerPrincipal: "peer:peer-b",
+		}); err != nil {
+			preStore.Close()
+			t.Fatalf("seed legacy coordinator session: %v", err)
+		}
+		if err := preStore.UpsertSession(state.Session{
+			ConversationID: privateNonCoordConv,
+			NodeID:         b.Node.NodeID,
+			Workspace:      ws,
+			Status:         "completed",
+			OwnerPrincipal: "peer:peer-b",
+		}); err != nil {
+			preStore.Close()
+			t.Fatalf("seed private peer-b session: %v", err)
+		}
+		if err := preStore.Close(); err != nil {
+			t.Fatalf("close pre-seeded state db: %v", err)
+		}
+	})
+
+	peerCTLS, err := peer.NewClientTLSConfig(h.secrets, "peer-c")
+	if err != nil {
+		t.Fatalf("peer-c client TLS: %v", err)
+	}
+	peerCClient := &http.Client{Transport: &http.Transport{TLSClientConfig: peerCTLS}}
+
+	waitTaskDone := func(taskID string) {
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			got, err := h.store.GetTask(taskID)
+			if err == nil && (got.Status == "completed" || got.Status == "failed") {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	// 1. Verify server.New normalized legacy peer:peer-b coordinator row to 'local',
+	//    while leaving non-coordinator peer:peer-b row untouched.
+	healedSess, err := h.store.GetSession(legacyCoordConv)
+	if err != nil || healedSess.OwnerPrincipal != "local" {
+		t.Fatalf("expected legacy coordinator session normalized to 'local' on server.New, got sess=%+v err=%v", healedSess, err)
+	}
+	privSess, err := h.store.GetSession(privateNonCoordConv)
+	if err != nil || privSess.OwnerPrincipal != "peer:peer-b" {
+		t.Fatalf("expected non-coordinator peer session to remain 'peer:peer-b', got sess=%+v err=%v", privSess, err)
+	}
+
+	// 2. Allowlisted peer-a succeeds on normalized coordinator conversation and keeps OwnerPrincipal='local'.
+	code, okTask1, raw := submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "boss-to-boss delegation on healed coordinator conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": legacyCoordConv,
+			"prompt":          "hello boss",
+		},
+	})
+	if code != http.StatusCreated || okTask1 == nil {
+		t.Fatalf("expected 201 for allowlisted peer-a on coordinator conv, got %d body=%s", code, string(raw))
+	}
+	waitTaskDone(okTask1.TaskID)
+	afterSess1, err := h.store.GetSession(legacyCoordConv)
+	if err != nil || afterSess1.OwnerPrincipal != "local" {
+		t.Fatalf("expected coordinator session to retain OwnerPrincipal='local', got sess=%+v err=%v", afterSess1, err)
+	}
+
+	// 3. First-touch by allowlisted peer-a on an unpersisted coordinator conversation succeeds
+	//    and records OwnerPrincipal='local' (never 'peer:peer-a').
+	code, okTask2, raw := submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "boss-to-boss first-touch on fresh coordinator conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": freshCoordConv,
+			"prompt":          "first touch boss",
+		},
+	})
+	if code != http.StatusCreated || okTask2 == nil {
+		t.Fatalf("expected 201 for allowlisted peer-a first-touching coordinator conv, got %d body=%s", code, string(raw))
+	}
+	waitTaskDone(okTask2.TaskID)
+	afterSess2, err := h.store.GetSession(freshCoordConv)
+	if err != nil || afterSess2.OwnerPrincipal != "local" {
+		t.Fatalf("expected first-touched coordinator session to persist OwnerPrincipal='local', got sess=%+v err=%v", afterSess2, err)
+	}
+
+	// 4. Non-allowlisted peer-c (and former legacy owner peer-b, also not in allowlist) are rejected with 403.
+	for _, tc := range []struct {
+		peerName string
+		client   *http.Client
+	}{
+		{"peer-c", peerCClient},
+		{"peer-b", h.peerBClient},
+	} {
+		code, _, raw = submitTaskHTTP(t, tc.client, h.peerTS.URL, "", map[string]any{
+			"sender_node":    tc.peerName,
+			"recipient_node": "node-b",
+			"hop_chain":      []string{tc.peerName},
+			"capability":     "project.analyze",
+			"description":    "unauthorized peer targeting coordinator conv",
+			"context": map[string]any{
+				"workspace":       h.peerAOnlyWS,
+				"conversation_id": legacyCoordConv,
+				"prompt":          "should fail",
+			},
+		})
+		if code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-allowlisted %s on coordinator conv, got %d body=%s", tc.peerName, code, string(raw))
+		}
+	}
+
+	// 5. Non-coordinator peer-private session remains strictly isolated even if listed in peer-a's AllowedConversations.
+	code, _, raw = submitTaskHTTP(t, h.peerAClient, h.peerTS.URL, "", map[string]any{
+		"sender_node":    "peer-a",
+		"recipient_node": "node-b",
+		"hop_chain":      []string{"peer-a"},
+		"capability":     "project.analyze",
+		"description":    "peer-a targeting peer-b private non-coordinator conv",
+		"context": map[string]any{
+			"workspace":       h.peerAOnlyWS,
+			"conversation_id": privateNonCoordConv,
+			"prompt":          "should fail",
+		},
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected 403 for peer-a targeting non-coordinator peer-b session, got %d body=%s", code, string(raw))
+	}
+}

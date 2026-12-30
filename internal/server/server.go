@@ -55,12 +55,13 @@ type Server struct {
 	watchedTasks  map[string]struct{}
 }
 
-// ConfigurePolicy applies relay and per-peer authorization rules from bundle onto pol.
+// ConfigurePolicy applies relay, coordinator conversation, and per-peer authorization rules from bundle onto pol.
 func ConfigurePolicy(pol *policy.Engine, bundle *config.Bundle) {
 	if pol == nil || bundle == nil {
 		return
 	}
 	pol.SetRelayPolicy(bundle.Node.AllowPeerRelay)
+	pol.SetCoordinatorConversations(bundle.Node.CoordinatorConversations)
 	peerPols := make(map[string]policy.PeerPolicy, len(bundle.Peers.Peers))
 	for _, p := range bundle.Peers.Peers {
 		caps := make(map[string]bool, len(p.AllowedCapabilities))
@@ -89,6 +90,9 @@ func ConfigurePolicy(pol *policy.Engine, bundle *config.Bundle) {
 
 func New(bundle *config.Bundle, store *state.Store, pol *policy.Engine, reg *registry.Registry, mgr *worker.Manager, pc *peer.Client) *Server {
 	ConfigurePolicy(pol, bundle)
+	if store != nil && bundle != nil && len(bundle.Node.CoordinatorConversations) > 0 {
+		_, _ = store.NormalizeCoordinatorSessionsOwner(bundle.Node.CoordinatorConversations)
+	}
 	s := &Server{
 		bundle:       bundle,
 		store:        store,

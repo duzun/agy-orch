@@ -34,14 +34,38 @@ type PeerPolicy struct {
 }
 
 type Engine struct {
-	mu               sync.RWMutex
-	NodeID           string
-	MaxHops          int
-	AllowedPaths     []string
-	DeniedPaths      []string
-	ApprovalRequired map[string]bool
-	AllowPeerRelay   bool
-	Peers            map[string]PeerPolicy
+	mu                       sync.RWMutex
+	NodeID                   string
+	MaxHops                  int
+	AllowedPaths             []string
+	DeniedPaths              []string
+	ApprovalRequired         map[string]bool
+	AllowPeerRelay           bool
+	Peers                    map[string]PeerPolicy
+	CoordinatorConversations map[string]bool
+}
+
+func (e *Engine) SetCoordinatorConversations(convs []string) {
+	cp := make(map[string]bool, len(convs))
+	for _, raw := range convs {
+		if cid := strings.TrimSpace(raw); cid != "" {
+			cp[cid] = true
+		}
+	}
+	e.mu.Lock()
+	e.CoordinatorConversations = cp
+	e.mu.Unlock()
+}
+
+func (e *Engine) IsCoordinatorConversation(convID string) bool {
+	cid := strings.TrimSpace(convID)
+	if cid == "" {
+		return false
+	}
+	e.mu.RLock()
+	ok := e.CoordinatorConversations[cid]
+	e.mu.RUnlock()
+	return ok
 }
 
 func (e *Engine) SetRelayPolicy(allowPeerRelay bool) {

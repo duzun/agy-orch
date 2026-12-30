@@ -261,8 +261,9 @@ func (e *Engine) AuthorizeConversation(caller Principal, convID, resolvedWorkspa
 	}
 	if e.IsConversationAllowlisted(caller, convID) {
 		// Allowlisted sharing applies to local conversations (including local CLI conversations
-		// not yet recorded in orchd's sessions table), never another peer's private session.
-		if !sessionExists || owner == "" || owner == "local" {
+		// not yet recorded in orchd's sessions table) and configured coordinator conversations,
+		// never another peer's private session.
+		if !sessionExists || owner == "" || owner == "local" || e.IsCoordinatorConversation(convID) {
 			return nil
 		}
 	}

@@ -472,3 +472,94 @@ func TestStoreIdempotentRemoteAndWorkerUpdates(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+func TestNormalizeCoordinatorSessionsOwner(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "coord-norm.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	seed := []Session{
+		{
+			ConversationID: "conv-coord-1",
+			NodeID:         "node-a",
+			Workspace:      "/ws/a",
+			Status:         "completed",
+			OwnerPrincipal: "peer:peer-b",
+		},
+		{
+			ConversationID: "conv-coord-2",
+			NodeID:         "node-a",
+			Workspace:      "/ws/a",
+			Status:         "completed",
+			OwnerPrincipal: "peer:peer-c",
+		},
+		{
+			ConversationID: "conv-coord-already-local",
+			NodeID:         "node-a",
+			Workspace:      "/ws/a",
+			Status:         "completed",
+			OwnerPrincipal: "local",
+		},
+		{
+			ConversationID: "conv-peer-private",
+			NodeID:         "node-a",
+			Workspace:      "/ws/a",
+			Status:         "completed",
+			OwnerPrincipal: "peer:peer-b",
+		},
+	}
+	for _, s := range seed {
+		if err := st.UpsertSession(s); err != nil {
+			t.Fatalf("UpsertSession(%s): %v", s.ConversationID, err)
+		}
+	}
+
+	// Empty / whitespace-only input is a safe no-op
+	if n, err := st.NormalizeCoordinatorSessionsOwner([]string{"", "   "}); err != nil || n != 0 {
+		t.Fatalf("expected 0 affected rows for empty input, got n=%d err=%v", n, err)
+	}
+
+	// Normalize coordinator IDs (with whitespace, duplicates, and non-existent ID):
+	// should heal conv-coord-1 and conv-coord-2 (2 rows), skip already-local, and leave conv-peer-private untouched.
+	affected, err := st.NormalizeCoordinatorSessionsOwner([]string{
+		"  conv-coord-1 ",
+		"conv-coord-1",
+		"conv-coord-2",
+		"conv-coord-already-local",
+		"conv-coord-unpersisted",
+		"",
+	})
+	if err != nil {
+		t.Fatalf("NormalizeCoordinatorSessionsOwner: %v", err)
+	}
+	if affected != 2 {
+		t.Fatalf("expected 2 affected rows, got %d", affected)
+	}
+
+	for _, cid := range []string{"conv-coord-1", "conv-coord-2", "conv-coord-already-local"} {
+		got, err := st.GetSession(cid)
+		if err != nil {
+			t.Fatalf("GetSession(%s): %v", cid, err)
+		}
+		if got.OwnerPrincipal != "local" {
+			t.Fatalf("expected %s OwnerPrincipal='local', got %q", cid, got.OwnerPrincipal)
+		}
+	}
+
+	priv, err := st.GetSession("conv-peer-private")
+	if err != nil {
+		t.Fatalf("GetSession(conv-peer-private): %v", err)
+	}
+	if priv.OwnerPrincipal != "peer:peer-b" {
+		t.Fatalf("expected non-coordinator peer session untouched as 'peer:peer-b', got %q", priv.OwnerPrincipal)
+	}
+
+	// Second run is idempotent and affects 0 rows
+	affectedAgain, err := st.NormalizeCoordinatorSessionsOwner([]string{"conv-coord-1", "conv-coord-2"})
+	if err != nil || affectedAgain != 0 {
+		t.Fatalf("expected 0 affected rows on second run, got n=%d err=%v", affectedAgain, err)
+	}
+}

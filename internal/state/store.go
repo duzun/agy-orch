@@ -767,6 +767,58 @@ func (s *Store) UpsertSession(sess Session) error {
 	return err
 }
 
+// NormalizeCoordinatorSessionsOwner sets owner_principal = 'local' for any existing
+// sessions row whose conversation_id is in convIDs (trimmed, non-empty, deduplicated)
+// and whose owner_principal != 'local', returning the total affected row count.
+func (s *Store) NormalizeCoordinatorSessionsOwner(convIDs []string) (int64, error) {
+	if s == nil || s.db == nil || len(convIDs) == 0 {
+		return 0, nil
+	}
+	seen := make(map[string]bool, len(convIDs))
+	cleaned := make([]string, 0, len(convIDs))
+	for _, raw := range convIDs {
+		cid := strings.TrimSpace(raw)
+		if cid == "" || seen[cid] {
+			continue
+		}
+		seen[cid] = true
+		cleaned = append(cleaned, cid)
+	}
+	if len(cleaned) == 0 {
+		return 0, nil
+	}
+
+	var total int64
+	const batchSize = 500
+	for start := 0; start < len(cleaned); start += batchSize {
+		end := start + batchSize
+		if end > len(cleaned) {
+			end = len(cleaned)
+		}
+		batch := cleaned[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, cid := range batch {
+			placeholders[i] = "?"
+			args[i] = cid
+		}
+		query := fmt.Sprintf(
+			"UPDATE sessions SET owner_principal = 'local' WHERE conversation_id IN (%s) AND owner_principal != 'local'",
+			strings.Join(placeholders, ","),
+		)
+		res, err := s.db.Exec(query, args...)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
+}
+
 func (s *Store) GetSession(conversationID string) (*Session, error) {
 	var sess Session
 	err := s.db.QueryRow(
