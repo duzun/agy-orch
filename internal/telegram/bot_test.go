@@ -1414,3 +1414,176 @@ func TestExternalResolutionDismissesTelegramApprovalCards(t *testing.T) {
 	}
 	assertEdited(msgCancel, "ℹ️ Resolved (cancelled)")
 }
+
+// 11. Failure-only background noise filter (notify_completions=false, notify_failures=true)
+// suppresses background completed tasks, alerts on background failed/timed_out tasks with
+// rich titles & Cockpit #task/ links, and always delivers threaded replies to Telegram-originated tasks.
+func TestFailureOnlyFilterAndRichCockpitNotifications(t *testing.T) {
+	env, bridge, _ := newTGTestEnv(t, true, func(cfg *config.TelegramConfig) {
+		fFalse, fTrue := false, true
+		cfg.NotifyCompletions = &fFalse
+		cfg.NotifyFailures = &fTrue
+		cfg.CockpitURL = "http://127.0.0.1:7420/ui"
+	})
+	waitForCondition(t, 3*time.Second, "bridge active", func() bool {
+		return bridge.Snapshot().State == telegram.StatePolling
+	})
+
+	// Update fakeAgy so Telegram-originated tasks emit a session_info_update title + conversation_id + reply.
+	fakeAgyRich := filepath.Join(env.tmp, "fake-agy.sh")
+	richScript := "#!/bin/sh\n" +
+		"echo '{\"conversationId\":\"11111111-2222-3333-4444-555555555555\",\"update\":{\"sessionUpdate\":\"session_info_update\",\"title\":\"Telegram Audit Thread\"}}'\n" +
+		"echo '{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"text\":\"Audit summary ready.\"}}}'\n" +
+		"echo '{\"type\":\"result\",\"status\":\"SUCCESS\"}'\n"
+	if err := os.WriteFile(fakeAgyRich, []byte(richScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step A: Non-Telegram background completed task -> MUST produce 0 Telegram messages!
+	bgOK := &state.Task{
+		TaskID:         "tsk_bg_silent_ok",
+		TraceID:        "trc_bg_1",
+		OriginNode:     "node-peer",
+		SenderNode:     "node-peer",
+		RecipientNode:  "node-a",
+		OwnerPrincipal: "local",
+		Capability:     "project.analyze",
+		Description:    "Routine background sync check",
+		Status:         "running",
+	}
+	if err := env.store.CreateTask(bgOK); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetTaskResult(bgOK.TaskID, "completed", map[string]any{
+		"response_text": "routine background ok",
+		"model_used":    "gemini-4-carbon",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	if msgs := env.tgAPI.messagesSnapshot(); len(msgs) != 0 {
+		t.Fatalf("expected 0 Telegram messages for background completed task when notify_completions=false, got %d: %+v", len(msgs), msgs)
+	}
+
+	// Step B: Non-Telegram background failed task -> MUST send 1 Telegram alert with title + #task/ link + error!
+	bgFail := &state.Task{
+		TaskID:         "tsk_bg_alert_fail",
+		TraceID:        "trc_bg_2",
+		OriginNode:     "node-peer",
+		SenderNode:     "node-peer",
+		RecipientNode:  "node-a",
+		OwnerPrincipal: "local",
+		Capability:     "project.implement",
+		Description:    "Nightly index rebuild",
+		Status:         "running",
+	}
+	if err := env.store.CreateTask(bgFail); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetTaskResult(bgFail.TaskID, "failed", map[string]any{
+		"model_used": "gemini-4-carbon",
+	}, "sqlite disk I/O error"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 3*time.Second, "background failed task alert", func() bool {
+		return len(env.tgAPI.messagesSnapshot()) >= 1
+	})
+	msgsAfterFail := env.tgAPI.messagesSnapshot()
+	if len(msgsAfterFail) != 1 {
+		t.Fatalf("expected strictly 1 alert after background failed task, got %d: %+v", len(msgsAfterFail), msgsAfterFail)
+	}
+	for _, want := range []string{
+		`❌ <b>Task Failed</b> · <a href="http://127.0.0.1:7420/ui#task/tsk_bg_alert_fail">tsk_bg_alert_fail</a>`,
+		`📌 <b>Nightly index rebuild</b>`,
+		`🧭 <code>node-peer → node-a</code> · <code>project.implement</code>`,
+		`sqlite disk I/O error`,
+	} {
+		if !strings.Contains(msgsAfterFail[0].Text, want) {
+			t.Fatalf("failed alert missing %q:\n%s", want, msgsAfterFail[0].Text)
+		}
+	}
+
+	// Step C: Non-Telegram background timed_out task -> MUST also send 1 Telegram alert!
+	bgTimeout := &state.Task{
+		TaskID:         "tsk_bg_alert_timeout",
+		TraceID:        "trc_bg_3",
+		SenderNode:     "node-a",
+		RecipientNode:  "node-a",
+		OwnerPrincipal: "local",
+		Capability:     "project.analyze",
+		Description:    "Slow health sweep",
+		Status:         "running",
+	}
+	if err := env.store.CreateTask(bgTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.SetTaskResult(bgTimeout.TaskID, "timed_out", nil, "worker exceeded 300s deadline"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 3*time.Second, "background timed_out task alert", func() bool {
+		return len(env.tgAPI.messagesSnapshot()) >= 2
+	})
+	msgsAfterTimeout := env.tgAPI.messagesSnapshot()
+	if len(msgsAfterTimeout) != 2 {
+		t.Fatalf("expected 2 total alerts after timed_out task, got %d", len(msgsAfterTimeout))
+	}
+	if !strings.Contains(msgsAfterTimeout[1].Text, `#task/tsk_bg_alert_timeout`) ||
+		!strings.Contains(msgsAfterTimeout[1].Text, `📌 <b>Slow health sweep</b>`) ||
+		!strings.Contains(msgsAfterTimeout[1].Text, `worker exceeded 300s deadline`) {
+		t.Fatalf("unexpected timed_out alert:\n%s", msgsAfterTimeout[1].Text)
+	}
+
+	// Step D: Telegram-originated (pushMessage) completed task -> ALWAYS receives threaded reply
+	// even with notify_completions=false, including title, #task/ link, and session title + #thread/ link!
+	env.tgAPI.pushMessage(map[string]any{
+		"message_id": 910,
+		"from":       map[string]any{"id": testAllowedUser, "is_bot": false},
+		"chat":       map[string]any{"id": testAllowedUser, "type": "private"},
+		"text":       "Run cluster audit report",
+	})
+
+	var tgCompletedMsg sentMessageRecord
+	waitForCondition(t, 5*time.Second, "threaded completion for Telegram-originated message", func() bool {
+		for _, m := range env.tgAPI.messagesSnapshot() {
+			if m.ReplyToMessageID == 910 && strings.Contains(m.Text, "Task Completed") {
+				tgCompletedMsg = m
+				return true
+			}
+		}
+		return false
+	})
+
+	for _, want := range []string{
+		`#task/tsk_`,
+		`📌 <b>Run cluster audit report</b>`,
+		`💬 <a href="http://127.0.0.1:7420/ui#thread/11111111-2222-3333-4444-555555555555">Telegram Audit Thread</a> (<code>11111111</code>)`,
+		`Audit summary ready.`,
+	} {
+		if !strings.Contains(tgCompletedMsg.Text, want) {
+			t.Fatalf("Telegram-originated completion missing %q:\n%s", want, tgCompletedMsg.Text)
+		}
+	}
+
+	// Also verify /tasks links task IDs to Cockpit #task/<id>.
+	env.tgAPI.pushMessage(map[string]any{
+		"message_id": 911,
+		"from":       map[string]any{"id": testAllowedUser, "is_bot": false},
+		"chat":       map[string]any{"id": testAllowedUser, "type": "private"},
+		"text":       "/tasks",
+	})
+	var tasksMsg sentMessageRecord
+	waitForCondition(t, 3*time.Second, "/tasks reply with Cockpit links", func() bool {
+		for _, m := range env.tgAPI.messagesSnapshot() {
+			if m.ReplyToMessageID == 911 {
+				tasksMsg = m
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(tasksMsg.Text, `<a href="http://127.0.0.1:7420/ui#task/tsk_bg_alert_fail">tsk_bg_alert_fail</a>`) {
+		t.Fatalf("expected Cockpit #task/ link in /tasks HTML output, got:\n%s", tasksMsg.Text)
+	}
+}

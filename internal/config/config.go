@@ -594,6 +594,8 @@ type TelegramConfig struct {
 	NotifyApprovals        *bool                       `yaml:"notify_approvals,omitempty" json:"notify_approvals,omitempty"`
 	ApprovalNotifyDelaySec *int                        `yaml:"approval_notify_delay_sec,omitempty" json:"approval_notify_delay_sec,omitempty"` // default 8 (0 = immediate)
 	NotifyCompletions      *bool                       `yaml:"notify_completions,omitempty" json:"notify_completions,omitempty"`
+	NotifyFailures         *bool                       `yaml:"notify_failures,omitempty" json:"notify_failures,omitempty"`
+	CockpitURL             string                      `yaml:"cockpit_url,omitempty" json:"cockpit_url,omitempty"` // default "http://127.0.0.1:7420/ui"; "none" or "-" disables links
 	WakeRemoteControl      bool                        `yaml:"wake_remote_control,omitempty" json:"wake_remote_control,omitempty"`
 	DefaultRoute           TelegramRouteConfig         `yaml:"default_route,omitempty" json:"default_route,omitempty"`
 	PhotoRoute             TelegramRouteConfig         `yaml:"photo_route,omitempty" json:"photo_route,omitempty"`
@@ -606,6 +608,7 @@ const (
 	defaultTelegramPhotoStagingDir        = "~/.local/share/orch/telegram-inbox"
 	defaultTelegramPollTimeoutSec         = 25
 	defaultTelegramApprovalNotifyDelaySec = 8
+	defaultTelegramCockpitURL             = "http://127.0.0.1:7420/ui"
 	defaultTelegramTranscribeURL          = "https://api.groq.com/openai/v1"
 	defaultTelegramTranscribeModel        = "whisper-large-v3-turbo"
 )
@@ -641,6 +644,34 @@ func (c TelegramConfig) ShouldNotifyCompletions() bool {
 		return true
 	}
 	return *c.NotifyCompletions
+}
+
+// ShouldNotifyFailures reports whether failed or timed_out background task
+// notifications are enabled. When NotifyFailures is nil, it falls back to
+// ShouldNotifyCompletions() for backward compatibility.
+func (c TelegramConfig) ShouldNotifyFailures() bool {
+	if c.NotifyFailures != nil {
+		return *c.NotifyFailures
+	}
+	return c.ShouldNotifyCompletions()
+}
+
+func isDisabledCockpitURL(s string) bool {
+	return strings.EqualFold(s, "none") || s == "-"
+}
+
+// EffectiveCockpitURL returns the trimmed Cockpit UI base URL used for #task/
+// and #thread/ deep-links, defaulting to http://127.0.0.1:7420/ui when empty,
+// or "" when disabled via "none" or "-".
+func (c TelegramConfig) EffectiveCockpitURL() string {
+	trimmed := strings.TrimRight(strings.TrimSpace(c.CockpitURL), "/")
+	if trimmed == "" {
+		return defaultTelegramCockpitURL
+	}
+	if isDisabledCockpitURL(trimmed) {
+		return ""
+	}
+	return trimmed
 }
 
 func normalizeTelegramRoute(r TelegramRouteConfig, routeName string) (TelegramRouteConfig, error) {
@@ -724,6 +755,28 @@ func (c TelegramConfig) Normalized() (TelegramConfig, error) {
 	}
 	if out.NotifyCompletions == nil {
 		out.NotifyCompletions = boolPtr(true)
+	}
+
+	out.CockpitURL = strings.TrimRight(strings.TrimSpace(out.CockpitURL), "/")
+	if out.CockpitURL == "" {
+		out.CockpitURL = defaultTelegramCockpitURL
+	} else if !isDisabledCockpitURL(out.CockpitURL) {
+		u, err := url.Parse(out.CockpitURL)
+		if err != nil {
+			return out, fmt.Errorf("invalid telegram.cockpit_url %q: %w", c.CockpitURL, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if (scheme != "http" && scheme != "https") || u.Host == "" || strings.TrimSpace(u.Hostname()) == "" || u.User != nil {
+			return out, fmt.Errorf("invalid telegram.cockpit_url %q: must use http:// or https:// with a non-empty host and no userinfo", c.CockpitURL)
+		}
+		if u.RawQuery != "" || u.Fragment != "" {
+			return out, fmt.Errorf("invalid telegram.cockpit_url %q: must not include query or fragment", c.CockpitURL)
+		}
+		if portStr := u.Port(); portStr != "" {
+			if portNum, err := strconv.Atoi(portStr); err != nil || portNum < 1 || portNum > 65535 {
+				return out, fmt.Errorf("invalid telegram.cockpit_url %q: invalid port %q", c.CockpitURL, portStr)
+			}
+		}
 	}
 
 	if len(out.AllowedUserIDs) > 0 {

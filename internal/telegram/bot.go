@@ -1080,13 +1080,54 @@ func (b *Bridge) handleAwaitingApprovalEvent(ctx context.Context, token, taskID 
 	b.notifyTaskAwaitingApproval(ctx, token, resp.Task)
 }
 
+func (b *Bridge) resolveSessionTitle(ctx context.Context, convID string, events []state.TaskEvent) string {
+	if title := ExtractSessionTitle(events); title != "" {
+		return title
+	}
+	convID = strings.TrimSpace(convID)
+	if convID == "" {
+		return ""
+	}
+	var sessResp struct {
+		Sessions []struct {
+			ConversationID string `json:"conversation_id"`
+			Title          string `json:"title"`
+		} `json:"sessions"`
+	}
+	code, _, err := b.callOrch(ctx, http.MethodGet, "/v1/sessions?limit=200", nil, &sessResp)
+	if err != nil || code != http.StatusOK {
+		return ""
+	}
+	for _, s := range sessResp.Sessions {
+		if strings.TrimSpace(s.ConversationID) == convID {
+			if t := collapseWhitespace(s.Title); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
+}
+
 func (b *Bridge) notifyTaskAwaitingApproval(ctx context.Context, token string, task state.Task) {
 	if !b.markApprovalNotified(task) {
 		return
 	}
-	htmlMsg := FormatApprovalHTML(task, b.nodeID)
-	plainMsg := fmt.Sprintf("⏳ Approval Required\nTask: %s\nCapability: %s\n%s",
-		task.TaskID, task.Capability, TruncateRunes(task.Description, 600))
+	convID := extractTaskConversationID(task)
+	sessionTitle := b.resolveSessionTitle(ctx, convID, nil)
+	cockpitURL := b.cfg.EffectiveCockpitURL()
+	htmlMsg := FormatApprovalHTMLWithMeta(task, TerminalFormatMeta{
+		NodeID:       b.nodeID,
+		CockpitURL:   cockpitURL,
+		SessionTitle: sessionTitle,
+	})
+	plainMsg := fmt.Sprintf("⏳ Approval Required\nTask: %s\nCapability: %s",
+		task.TaskID, task.Capability)
+	if cockpitURL != "" && strings.TrimSpace(task.TaskID) != "" {
+		plainMsg += "\nLink: " + cockpitURL + "#task/" + url.PathEscape(strings.TrimSpace(task.TaskID))
+	}
+	if desc := TruncateRunes(strings.TrimSpace(task.Description), 600); desc != "" {
+		plainMsg += "\n" + desc
+	}
 	markup := approvalMarkup(task.TaskID)
 
 	for _, uid := range b.cfg.AllowedUserIDs {
@@ -1125,15 +1166,24 @@ func (b *Bridge) handleTerminalTaskEvent(ctx context.Context, token, taskID stri
 		return
 	}
 	orig, hasOrigin := b.lookupOrigin(resp.Task)
-	if !b.cfg.ShouldNotifyCompletions() && !hasOrigin {
+	st := strings.ToLower(strings.TrimSpace(resp.Task.Status))
+	isFailure := st == "failed" || st == "timed_out"
+	notifyBroadcast := b.cfg.ShouldNotifyCompletions() || (isFailure && b.cfg.ShouldNotifyFailures())
+	if !hasOrigin && !notifyBroadcast {
 		return
 	}
 	if !b.markTerminalNotified(resp.Task.TaskID) {
 		return
 	}
 
+	convID := extractTaskConversationID(resp.Task)
+	sessionTitle := b.resolveSessionTitle(ctx, convID, resp.Events)
 	replyText := ExtractTaskReply(resp.Task, resp.Events)
-	htmlChunks, plainChunks := FormatTerminalChunks(resp.Task, replyText)
+	htmlChunks, plainChunks := FormatTerminalChunksWithMeta(resp.Task, replyText, TerminalFormatMeta{
+		NodeID:       b.nodeID,
+		CockpitURL:   b.cfg.EffectiveCockpitURL(),
+		SessionTitle: sessionTitle,
+	})
 
 	sendToChat := func(chatID, replyMsgID int64) {
 		for i := range htmlChunks {
@@ -1153,7 +1203,7 @@ func (b *Bridge) handleTerminalTaskEvent(ctx context.Context, token, taskID stri
 
 	if hasOrigin {
 		sendToChat(orig.ChatID, orig.MessageID)
-		if b.cfg.ShouldNotifyCompletions() {
+		if notifyBroadcast {
 			for _, uid := range b.cfg.AllowedUserIDs {
 				if uid != orig.ChatID {
 					sendToChat(uid, 0)
@@ -1680,21 +1730,27 @@ func (b *Bridge) cmdTasks(ctx context.Context, token string, msg *tgMessage) {
 		}
 	}
 
+	cockpitURL := b.cfg.EffectiveCockpitURL()
 	var htmlBuf, plainBuf strings.Builder
 	htmlBuf.WriteString("📋 <b>Recent Tasks</b>\n")
 	plainBuf.WriteString("📋 Recent Tasks\n")
 	for _, t := range resp.Tasks {
 		icon := statusIcon(t.Status)
 		desc := TruncateRunes(strings.TrimSpace(t.Description), 60)
+		taskHTML := fmt.Sprintf("<code>%s</code>", html.EscapeString(t.TaskID))
+		if cockpitURL != "" && strings.TrimSpace(t.TaskID) != "" {
+			taskHref := cockpitURL + "#task/" + url.PathEscape(strings.TrimSpace(t.TaskID))
+			taskHTML = fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(taskHref), html.EscapeString(t.TaskID))
+		}
 		if desc != "" {
-			fmt.Fprintf(&htmlBuf, "%s <code>%s</code> [%s] <code>%s</code> — %s\n",
-				icon, html.EscapeString(t.TaskID), html.EscapeString(t.Status),
+			fmt.Fprintf(&htmlBuf, "%s %s [%s] <code>%s</code> — %s\n",
+				icon, taskHTML, html.EscapeString(t.Status),
 				html.EscapeString(t.Capability), html.EscapeString(desc))
 			fmt.Fprintf(&plainBuf, "%s %s [%s] %s — %s\n",
 				icon, t.TaskID, t.Status, t.Capability, desc)
 		} else {
-			fmt.Fprintf(&htmlBuf, "%s <code>%s</code> [%s] <code>%s</code>\n",
-				icon, html.EscapeString(t.TaskID), html.EscapeString(t.Status),
+			fmt.Fprintf(&htmlBuf, "%s %s [%s] <code>%s</code>\n",
+				icon, taskHTML, html.EscapeString(t.Status),
 				html.EscapeString(t.Capability))
 			fmt.Fprintf(&plainBuf, "%s %s [%s] %s\n",
 				icon, t.TaskID, t.Status, t.Capability)

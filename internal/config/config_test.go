@@ -863,4 +863,89 @@ telegram:
 	if bundleZero.Node.Telegram.ApprovalNotifyDelay() != 0 {
 		t.Fatalf("expected YAML approval_notify_delay_sec=0 -> 0s, got %v", bundleZero.Node.Telegram.ApprovalNotifyDelay())
 	}
+
+	// 7. CockpitURL & NotifyFailures defaults, fallback semantics, disablement, and validation.
+	if normDef.CockpitURL != "http://127.0.0.1:7420/ui" || normDef.EffectiveCockpitURL() != "http://127.0.0.1:7420/ui" {
+		t.Fatalf("expected default cockpit_url http://127.0.0.1:7420/ui, got raw=%q effective=%q",
+			normDef.CockpitURL, normDef.EffectiveCockpitURL())
+	}
+	if (TelegramConfig{}).EffectiveCockpitURL() != "http://127.0.0.1:7420/ui" {
+		t.Fatalf("expected zero-value EffectiveCockpitURL default")
+	}
+	if !normDef.ShouldNotifyFailures() {
+		t.Fatalf("expected ShouldNotifyFailures=true by default")
+	}
+	// When NotifyFailures is omitted, it falls back to ShouldNotifyCompletions() (backward-compatible).
+	if tg.ShouldNotifyFailures() {
+		t.Fatalf("expected ShouldNotifyFailures=false when notify_completions=false and notify_failures is omitted")
+	}
+	fFalse, fTrue := false, true
+	if !(TelegramConfig{NotifyCompletions: &fFalse, NotifyFailures: &fTrue}).ShouldNotifyFailures() {
+		t.Fatalf("expected explicit NotifyFailures=true to override NotifyCompletions=false")
+	}
+	if (TelegramConfig{NotifyCompletions: &fTrue, NotifyFailures: &fFalse}).ShouldNotifyFailures() {
+		t.Fatalf("expected explicit NotifyFailures=false to override NotifyCompletions=true")
+	}
+
+	for _, disabledVal := range []string{"none", "NONE", " none/ ", "-", " - "} {
+		normDis, err := (TelegramConfig{CockpitURL: disabledVal}).Normalized()
+		if err != nil {
+			t.Fatalf("expected cockpit_url %q accepted as disabled: %v", disabledVal, err)
+		}
+		if got := normDis.EffectiveCockpitURL(); got != "" {
+			t.Fatalf("expected EffectiveCockpitURL()=\"\" for %q, got %q", disabledVal, got)
+		}
+	}
+
+	for _, validURL := range []string{
+		"http://127.0.0.1:7420/ui/",
+		"http://10.1.0.10:7420/ui",
+		"https://cockpit.example.net/ui/",
+	} {
+		normOK, err := (TelegramConfig{CockpitURL: validURL}).Normalized()
+		if err != nil {
+			t.Fatalf("expected cockpit_url %q valid: %v", validURL, err)
+		}
+		if normOK.EffectiveCockpitURL() == "" || normOK.EffectiveCockpitURL()[len(normOK.EffectiveCockpitURL())-1] == '/' {
+			t.Fatalf("expected trimmed non-empty EffectiveCockpitURL for %q, got %q", validURL, normOK.EffectiveCockpitURL())
+		}
+	}
+
+	for _, invalidURL := range []string{
+		"ftp://127.0.0.1:7420/ui",
+		"http://user:pass@127.0.0.1:7420/ui",
+		"http://",
+		"http://:7420/ui",
+		"http://127.0.0.1:99999/ui",
+		"http://127.0.0.1:7420/ui?tab=tasks",
+		"http://127.0.0.1:7420/ui#task/1",
+		"not-a-url",
+	} {
+		if _, err := (TelegramConfig{CockpitURL: invalidURL}).Normalized(); err == nil {
+			t.Fatalf("expected invalid cockpit_url %q to fail Normalized()", invalidURL)
+		}
+	}
+
+	yamlFailureFilter := `node_id: node-a
+telegram:
+  enabled: true
+  allowed_user_ids: [123456789]
+  notify_completions: false
+  notify_failures: true
+  cockpit_url: https://cockpit.example.net/ui/
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlFailureFilter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleFF, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load notify_failures + cockpit_url: %v", err)
+	}
+	if bundleFF.Node.Telegram.ShouldNotifyCompletions() || !bundleFF.Node.Telegram.ShouldNotifyFailures() {
+		t.Fatalf("unexpected notify flags from YAML: completions=%v failures=%v",
+			bundleFF.Node.Telegram.ShouldNotifyCompletions(), bundleFF.Node.Telegram.ShouldNotifyFailures())
+	}
+	if got := bundleFF.Node.Telegram.EffectiveCockpitURL(); got != "https://cockpit.example.net/ui" {
+		t.Fatalf("expected trimmed cockpit_url from YAML, got %q", got)
+	}
 }

@@ -83,7 +83,9 @@ telegram:
   poll_timeout_sec: 25
   notify_approvals: true
   approval_notify_delay_sec: 8           # grace window before pushing awaiting_approval cards (0 = immediate)
-  notify_completions: true
+  notify_completions: false              # suppress routine non-Telegram background completions
+  notify_failures: true                  # still alert on failed / timed_out background tasks (defaults to notify_completions)
+  cockpit_url: http://127.0.0.1:7420/ui  # base URL for #task/<id> and #thread/<conv_id> deep-links ("none" or "-" disables)
   wake_remote_control: false
   default_route:
     capability: antigravity.delegate
@@ -103,7 +105,7 @@ telegram:
 ```
 Supported Telegram commands: `/status`, `/tasks`, `/boss <text>`, `/approve <task_id>`, `/deny <task_id> [reason]`, `/cancel <task_id>`, `/wake [node_id]`, `/stop_all`, and `/help`. Plain text, staged photos (`<= 15 MiB`, `0600` files in `0700` staging dir), and transcribed voice notes (`<= 20 MiB`) route to `default_route` / `photo_route`.
 
-Pending approval notifications wait `approval_notify_delay_sec` (default `8s`) before pushing to Telegram so quickly-approved local tasks stay quiet, and previously sent approval cards are automatically edited (stripping inline buttons) when resolved externally. Local callers (including MCP `orch_task_submit`) can also pass `auto_approve: true` with `approval_reason` on `POST /v1/tasks` to atomically record approval and dispatch without entering `awaiting_approval`; mTLS peer requests with `auto_approve: true` are rejected with `403` and `auto_approve` is never forwarded outbound.
+Pending approval notifications wait `approval_notify_delay_sec` (default `8s`) before pushing to Telegram so quickly-approved local tasks stay quiet, and previously sent approval cards are automatically edited (stripping inline buttons) when resolved externally. Setting `notify_completions: false` with `notify_failures: true` suppresses non-Telegram background task completion noise while still alerting on `failed` / `timed_out` tasks and always delivering threaded replies for Telegram-originated messages. Task notifications, approval cards, and `/tasks` deep-link directly to `cockpit_url` (`#task/<task_id>` and `#thread/<conversation_id>`, disabled when set to `"none"` or `"-"`). Local callers (including MCP `orch_task_submit`) can also pass `auto_approve: true` with `approval_reason` on `POST /v1/tasks` to atomically record approval and dispatch without entering `awaiting_approval`; mTLS peer requests with `auto_approve: true` are rejected with `403` and `auto_approve` is never forwarded outbound.
 
 ## Configuration (`~/.config/orch`)
 Default config directory is `~/.config/orch` (override with `--config-dir` or `ORCH_CONFIG_DIR`).
