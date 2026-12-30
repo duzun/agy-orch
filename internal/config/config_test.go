@@ -829,4 +829,38 @@ telegram:
 	if tg.Transcription.BaseURL != "http://127.0.0.1:19001/v1" || tg.Transcription.Language != "en" {
 		t.Fatalf("unexpected transcription settings: %+v", tg.Transcription)
 	}
+	if tg.ApprovalNotifyDelay() != 8*time.Second {
+		t.Fatalf("expected default approval_notify_delay_sec=8s when omitted, got %v", tg.ApprovalNotifyDelay())
+	}
+
+	// Explicit 0 disables grace delay; positive value is respected; negative is rejected.
+	zero := 0
+	if normZero, err := (TelegramConfig{ApprovalNotifyDelaySec: &zero}).Normalized(); err != nil || normZero.ApprovalNotifyDelay() != 0 {
+		t.Fatalf("expected explicit 0 delay accepted as 0, got %v err=%v", normZero.ApprovalNotifyDelay(), err)
+	}
+	five := 5
+	if normFive, err := (TelegramConfig{ApprovalNotifyDelaySec: &five}).Normalized(); err != nil || normFive.ApprovalNotifyDelay() != 5*time.Second {
+		t.Fatalf("expected 5s delay, got %v err=%v", normFive.ApprovalNotifyDelay(), err)
+	}
+	neg := -1
+	if _, err := (TelegramConfig{ApprovalNotifyDelaySec: &neg}).Normalized(); err == nil {
+		t.Fatalf("expected negative approval_notify_delay_sec rejected")
+	}
+
+	yamlZeroDelay := `node_id: node-a
+telegram:
+  enabled: true
+  allowed_user_ids: [123456789]
+  approval_notify_delay_sec: 0
+`
+	if err := os.WriteFile(filepath.Join(tmp, "node.yaml"), []byte(yamlZeroDelay), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundleZero, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load approval_notify_delay_sec=0: %v", err)
+	}
+	if bundleZero.Node.Telegram.ApprovalNotifyDelay() != 0 {
+		t.Fatalf("expected YAML approval_notify_delay_sec=0 -> 0s, got %v", bundleZero.Node.Telegram.ApprovalNotifyDelay())
+	}
 }

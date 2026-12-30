@@ -521,6 +521,8 @@ type submitTaskRequest struct {
 	Constraints          json.RawMessage `json:"constraints,omitempty"`
 	Priority             int             `json:"priority,omitempty"`
 	ReplyTo              json.RawMessage `json:"reply_to,omitempty"`
+	AutoApprove          bool            `json:"auto_approve,omitempty"`
+	ApprovalReason       string          `json:"approval_reason,omitempty"`
 }
 
 // mergeConversationChain merges authoritative header chain metadata (injected by orchd mcp from
@@ -577,6 +579,15 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 
 	// Peer mTLS requests must authenticate sender_node and hop_chain provenance against client cert CN.
 	if peerCN != "" {
+		if req.AutoApprove {
+			_ = s.store.AppendAudit(actor, "peer.auto_approve_rejected", req.Capability, map[string]any{
+				"cert_cn": peerCN,
+			})
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "auto_approve is forbidden for peer requests",
+			})
+			return
+		}
 		if strings.TrimSpace(req.SenderNode) != peerCN {
 			_ = s.store.AppendAudit(actor, "peer.sender_mismatch", req.Capability, map[string]any{
 				"cert_cn":     peerCN,
@@ -821,8 +832,9 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 	hopChain := append(append([]string{}, req.HopChain...), s.bundle.Node.NodeID)
 
 	requiresApproval := s.policy.RequiresApproval(req.Capability, capDef.RequiresApproval)
+	autoApproved := !caller.IsPeer() && requiresApproval && req.AutoApprove
 	initialStatus := "queued"
-	if requiresApproval {
+	if requiresApproval && !autoApproved {
 		initialStatus = "awaiting_approval"
 	}
 
@@ -879,10 +891,11 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 		"sender_node":       task.SenderNode,
 		"owner_principal":   task.OwnerPrincipal,
 		"requires_approval": requiresApproval,
+		"auto_approved":     autoApproved,
 		"idempotency_key":   task.IdempotencyKey,
 	})
 
-	if requiresApproval {
+	if requiresApproval && !autoApproved {
 		app := state.Approval{
 			ApprovalID: newID("apr"),
 			TaskID:     task.TaskID,
@@ -902,12 +915,43 @@ func (s *Server) handleTaskSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var autoApproval *state.Approval
+	if autoApproved {
+		reason := strings.TrimSpace(req.ApprovalReason)
+		if reason == "" {
+			reason = "auto-approved on local submit"
+		}
+		app := state.Approval{
+			ApprovalID: newID("apr"),
+			TaskID:     task.TaskID,
+			Reason:     reason,
+			Decision:   "approved",
+			DecidedAt:  time.Now().UTC().Format(time.RFC3339),
+		}
+		_ = s.store.CreateApproval(app)
+		_ = s.store.AppendAudit(actor, "task.approval_approved", task.TaskID, map[string]any{
+			"reason":        reason,
+			"auto_approved": true,
+			"approval_id":   app.ApprovalID,
+		})
+		_ = s.store.AppendTaskEvent(task.TaskID, "approval_granted", map[string]any{
+			"reason":        reason,
+			"auto_approved": true,
+			"approval_id":   app.ApprovalID,
+		})
+		autoApproval = &app
+	}
+
 	_ = s.workers.Dispatch(task, capDef)
 	updated, err := s.store.GetTask(task.TaskID)
 	if err != nil {
 		updated = task
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"task": updated})
+	respBody := map[string]any{"task": updated}
+	if autoApproval != nil {
+		respBody["approval"] = autoApproval
+	}
+	writeJSON(w, http.StatusCreated, respBody)
 }
 
 func (s *Server) handleOutboundDelegation(w http.ResponseWriter, r *http.Request, req submitTaskRequest, actor string, caller policy.Principal, originNode, ownerPrincipal string) {
@@ -951,6 +995,7 @@ func (s *Server) handleOutboundDelegation(w http.ResponseWriter, r *http.Request
 	maxHops := s.policy.EffectiveMaxHops(req.MaxHops)
 	hopChain := append(append([]string{}, req.HopChain...), s.bundle.Node.NodeID)
 
+	// Never forward AutoApprove or ApprovalReason across mTLS peer boundaries.
 	outbound := submitTaskRequest{
 		IdempotencyKey: idemKey,
 		TraceID:        traceID,
@@ -1161,8 +1206,8 @@ func (s *Server) handleTaskApprove(w http.ResponseWriter, r *http.Request) {
 		if reason == "" {
 			reason = "approval denied"
 		}
-		_ = s.store.UpdateTaskStatus(id, "cancelled", reason)
 		_ = s.store.AppendTaskEvent(id, "approval_denied", map[string]any{"reason": reason})
+		_ = s.store.UpdateTaskStatus(id, "cancelled", reason)
 		updated, _ := s.store.GetTask(id)
 		writeJSON(w, http.StatusOK, map[string]any{"task": updated})
 		return

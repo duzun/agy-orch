@@ -82,6 +82,7 @@ telegram:
     - 123456789
   poll_timeout_sec: 25
   notify_approvals: true
+  approval_notify_delay_sec: 8           # grace window before pushing awaiting_approval cards (0 = immediate)
   notify_completions: true
   wake_remote_control: false
   default_route:
@@ -101,6 +102,8 @@ telegram:
     model: whisper-large-v3-turbo
 ```
 Supported Telegram commands: `/status`, `/tasks`, `/boss <text>`, `/approve <task_id>`, `/deny <task_id> [reason]`, `/cancel <task_id>`, `/wake [node_id]`, `/stop_all`, and `/help`. Plain text, staged photos (`<= 15 MiB`, `0600` files in `0700` staging dir), and transcribed voice notes (`<= 20 MiB`) route to `default_route` / `photo_route`.
+
+Pending approval notifications wait `approval_notify_delay_sec` (default `8s`) before pushing to Telegram so quickly-approved local tasks stay quiet, and previously sent approval cards are automatically edited (stripping inline buttons) when resolved externally. Local callers (including MCP `orch_task_submit`) can also pass `auto_approve: true` with `approval_reason` on `POST /v1/tasks` to atomically record approval and dispatch without entering `awaiting_approval`; mTLS peer requests with `auto_approve: true` are rejected with `403` and `auto_approve` is never forwarded outbound.
 
 ## Configuration (`~/.config/orch`)
 Default config directory is `~/.config/orch` (override with `--config-dir` or `ORCH_CONFIG_DIR`).

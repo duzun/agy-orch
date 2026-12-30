@@ -375,7 +375,7 @@ type tgTestEnv struct {
 	localTok  string
 }
 
-func newTGTestEnv(t *testing.T, writeTokenNow bool, customize func(*config.TelegramConfig)) (*tgTestEnv, *telegram.Bridge, context.CancelFunc) {
+func newTGTestEnv(t *testing.T, writeTokenNow bool, customize func(*config.TelegramConfig), extraOpts ...telegram.Option) (*tgTestEnv, *telegram.Bridge, context.CancelFunc) {
 	t.Helper()
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "workspace")
@@ -412,12 +412,14 @@ func newTGTestEnv(t *testing.T, writeTokenNow bool, customize func(*config.Teleg
 	nodeCfg.WorkerBackend = "print"
 	nodeCfg.AllowedPaths = []string{ws, inbox}
 	nodeCfg.DeniedPaths = []string{"/etc", filepath.Join(tmp, ".ssh")}
+	zeroDelay := 0
 	nodeCfg.Telegram = config.TelegramConfig{
-		Enabled:        true,
-		APIBaseURL:     tgAPI.URL,
-		BotTokenFile:   tokenFile,
-		AllowedUserIDs: []int64{testAllowedUser},
-		PollTimeoutSec: 1,
+		Enabled:                true,
+		APIBaseURL:             tgAPI.URL,
+		BotTokenFile:           tokenFile,
+		AllowedUserIDs:         []int64{testAllowedUser},
+		PollTimeoutSec:         1,
+		ApprovalNotifyDelaySec: &zeroDelay,
 		DefaultRoute: config.TelegramRouteConfig{
 			Capability: "project.analyze",
 			Workspace:  ws,
@@ -491,15 +493,19 @@ func newTGTestEnv(t *testing.T, writeTokenNow bool, customize func(*config.Teleg
 	logBuf := &safeLogBuffer{}
 	logger := log.New(logBuf, "", 0)
 
+	opts := []telegram.Option{
+		telegram.WithTokenPollInterval(20 * time.Millisecond),
+		telegram.WithErrorBackoff(20 * time.Millisecond),
+		telegram.WithLogger(logger),
+	}
+	opts = append(opts, extraOpts...)
 	bridge := telegram.NewBridge(
 		nodeCfg.Telegram,
 		nodeCfg.NodeID,
 		srv.Handler(),
 		bundle.LocalToken,
 		st,
-		telegram.WithTokenPollInterval(20*time.Millisecond),
-		telegram.WithErrorBackoff(20*time.Millisecond),
-		telegram.WithLogger(logger),
+		opts...,
 	)
 	srv.SetTelegram(bridge)
 
@@ -1244,4 +1250,167 @@ func TestStartupPendingApprovalsAndControlCommands(t *testing.T) {
 		}
 		return hasApprove && hasBoss && hasVoiceHint && hasStopAll
 	})
+}
+
+// 9. Grace window suppresses Telegram push when resolved before timer expires,
+// and pushes if still awaiting_approval when timer fires.
+func TestApprovalGraceWindowSuppressesQuickResolutionAndPushesUnattended(t *testing.T) {
+	env, bridge, _ := newTGTestEnv(t, true, nil, telegram.WithApprovalNotifyDelay(180*time.Millisecond))
+	waitForCondition(t, 3*time.Second, "bridge active", func() bool {
+		return bridge.Snapshot().State == telegram.StatePolling
+	})
+
+	// Case A: submit awaiting_approval task and approve externally well within grace window (180ms).
+	code, respBytes := callServerInProc(t, env, http.MethodPost, "/v1/tasks", map[string]any{
+		"capability":  "project.implement",
+		"description": "Quickly approved interactive task",
+		"context": map[string]any{
+			"workspace": env.ws,
+			"prompt":    "apply quick edit",
+		},
+	})
+	if code != http.StatusAccepted {
+		t.Fatalf("expected 202 awaiting_approval, got %d: %s", code, string(respBytes))
+	}
+	var quickSub struct {
+		Task state.Task `json:"task"`
+	}
+	_ = json.Unmarshal(respBytes, &quickSub)
+	quickTaskID := quickSub.Task.TaskID
+
+	time.Sleep(30 * time.Millisecond)
+	aCode, aBytes := callServerInProc(t, env, http.MethodPost, "/v1/tasks/"+quickTaskID+"/approve", map[string]any{
+		"decision": "approved",
+		"reason":   "approved in web UI",
+	})
+	if aCode != http.StatusOK {
+		t.Fatalf("expected 200 on quick approve, got %d: %s", aCode, string(aBytes))
+	}
+
+	// Wait past the grace window and confirm NO Approval Required message was pushed for quickTaskID.
+	time.Sleep(260 * time.Millisecond)
+	for _, m := range env.tgAPI.messagesSnapshot() {
+		if strings.Contains(m.Text, "Approval Required") && strings.Contains(m.Text, quickTaskID) {
+			t.Fatalf("grace window should have suppressed approval push for quickly resolved task %s", quickTaskID)
+		}
+	}
+
+	// Case B: submit an unattended awaiting_approval task and verify it pushes after the grace window.
+	code2, respBytes2 := callServerInProc(t, env, http.MethodPost, "/v1/tasks", map[string]any{
+		"capability":  "project.implement",
+		"description": "Unattended task needing mobile approval",
+		"context": map[string]any{
+			"workspace": env.ws,
+			"prompt":    "unattended edit",
+		},
+	})
+	if code2 != http.StatusAccepted {
+		t.Fatalf("expected 202 awaiting_approval, got %d: %s", code2, string(respBytes2))
+	}
+	var slowSub struct {
+		Task state.Task `json:"task"`
+	}
+	_ = json.Unmarshal(respBytes2, &slowSub)
+	slowTaskID := slowSub.Task.TaskID
+
+	// Immediately after submit (before 180ms grace window), no approval card should be sent yet.
+	time.Sleep(40 * time.Millisecond)
+	for _, m := range env.tgAPI.messagesSnapshot() {
+		if strings.Contains(m.Text, "Approval Required") && strings.Contains(m.Text, slowTaskID) {
+			t.Fatalf("approval card for %s sent before grace window elapsed", slowTaskID)
+		}
+	}
+
+	// After grace window elapses, approval card with inline buttons must arrive.
+	waitForCondition(t, 2*time.Second, "unattended approval card after grace window", func() bool {
+		for _, m := range env.tgAPI.messagesSnapshot() {
+			if strings.Contains(m.Text, "Approval Required") && strings.Contains(m.Text, slowTaskID) &&
+				strings.Contains(string(m.ReplyMarkup), "approve:"+slowTaskID) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// 10. External approval, denial, or cancellation auto-dismisses sent Telegram approval cards
+// by editing the message text and stripping inline buttons.
+func TestExternalResolutionDismissesTelegramApprovalCards(t *testing.T) {
+	env, bridge, _ := newTGTestEnv(t, true, nil)
+	waitForCondition(t, 3*time.Second, "bridge active", func() bool {
+		return bridge.Snapshot().State == telegram.StatePolling
+	})
+
+	submitPending := func(desc string) (string, int64) {
+		before := len(env.tgAPI.messagesSnapshot())
+		code, respBytes := callServerInProc(t, env, http.MethodPost, "/v1/tasks", map[string]any{
+			"capability":  "project.implement",
+			"description": desc,
+			"context": map[string]any{
+				"workspace": env.ws,
+				"prompt":    desc,
+			},
+		})
+		if code != http.StatusAccepted {
+			t.Fatalf("expected 202 awaiting_approval, got %d: %s", code, string(respBytes))
+		}
+		var sub struct {
+			Task state.Task `json:"task"`
+		}
+		_ = json.Unmarshal(respBytes, &sub)
+		taskID := sub.Task.TaskID
+
+		var cardMsgID int64
+		waitForCondition(t, 3*time.Second, "approval card sent for "+taskID, func() bool {
+			msgs := env.tgAPI.messagesSnapshot()
+			for i := before; i < len(msgs); i++ {
+				if strings.Contains(msgs[i].Text, "Approval Required") && strings.Contains(msgs[i].Text, taskID) {
+					// fakeTelegramAPI assigns message_id = index + 1 + 1000.
+					cardMsgID = int64(i + 1 + 1000)
+					return true
+				}
+			}
+			return false
+		})
+		return taskID, cardMsgID
+	}
+
+	assertEdited := func(msgID int64, wantBadge string) {
+		waitForCondition(t, 3*time.Second, "approval card edited with "+wantBadge, func() bool {
+			for _, e := range env.tgAPI.editsSnapshot() {
+				if e.MessageID == msgID && strings.Contains(e.Text, wantBadge) &&
+					strings.Contains(string(e.ReplyMarkup), `"inline_keyboard":[]`) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+
+	// Case A: external approval -> "✅ Approved externally"
+	taskApprove, msgApprove := submitPending("External approve dismissal test")
+	if code, raw := callServerInProc(t, env, http.MethodPost, "/v1/tasks/"+taskApprove+"/approve", map[string]any{
+		"decision": "approved",
+		"reason":   "approved via cockpit",
+	}); code != http.StatusOK {
+		t.Fatalf("external approve failed: %d %s", code, string(raw))
+	}
+	assertEdited(msgApprove, "✅ Approved externally")
+
+	// Case B: external denial -> "❌ Denied externally"
+	taskDeny, msgDeny := submitPending("External deny dismissal test")
+	if code, raw := callServerInProc(t, env, http.MethodPost, "/v1/tasks/"+taskDeny+"/approve", map[string]any{
+		"decision": "denied",
+		"reason":   "denied via cockpit",
+	}); code != http.StatusOK {
+		t.Fatalf("external deny failed: %d %s", code, string(raw))
+	}
+	assertEdited(msgDeny, "❌ Denied externally")
+
+	// Case C: external cancellation -> "ℹ️ Resolved (cancelled)"
+	taskCancel, msgCancel := submitPending("External cancel dismissal test")
+	if code, raw := callServerInProc(t, env, http.MethodPost, "/v1/tasks/"+taskCancel+"/cancel", map[string]any{}); code != http.StatusOK {
+		t.Fatalf("external cancel failed: %d %s", code, string(raw))
+	}
+	assertEdited(msgCancel, "ℹ️ Resolved (cancelled)")
 }

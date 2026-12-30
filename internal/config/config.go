@@ -41,6 +41,10 @@ func boolPtr(v bool) *bool {
 	return &v
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
 func DefaultRemoteControlWatchdogConfig() RemoteControlWatchdogConfig {
 	return RemoteControlWatchdogConfig{
 		Enabled:            boolPtr(true),
@@ -581,27 +585,29 @@ type TelegramTranscriptionConfig struct {
 // TelegramConfig configures the opt-in Telegram human-in-the-loop control and
 // task-routing bridge. Strictly fail-closed on AllowedUserIDs when enabled.
 type TelegramConfig struct {
-	Enabled           bool                        `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	APIBaseURL        string                      `yaml:"api_base_url,omitempty" json:"api_base_url,omitempty"`     // default "https://api.telegram.org"
-	BotTokenFile      string                      `yaml:"bot_token_file,omitempty" json:"bot_token_file,omitempty"` // default "~/.config/orch/secrets/telegram.token", expands ~/
-	InlineBotToken    string                      `yaml:"bot_token,omitempty" json:"-"`
-	AllowedUserIDs    []int64                     `yaml:"allowed_user_ids,omitempty" json:"allowed_user_ids,omitempty"` // fail-closed!
-	PollTimeoutSec    int                         `yaml:"poll_timeout_sec,omitempty" json:"poll_timeout_sec,omitempty"` // default 25
-	NotifyApprovals   *bool                       `yaml:"notify_approvals,omitempty" json:"notify_approvals,omitempty"`
-	NotifyCompletions *bool                       `yaml:"notify_completions,omitempty" json:"notify_completions,omitempty"`
-	WakeRemoteControl bool                        `yaml:"wake_remote_control,omitempty" json:"wake_remote_control,omitempty"`
-	DefaultRoute      TelegramRouteConfig         `yaml:"default_route,omitempty" json:"default_route,omitempty"`
-	PhotoRoute        TelegramRouteConfig         `yaml:"photo_route,omitempty" json:"photo_route,omitempty"`
-	Transcription     TelegramTranscriptionConfig `yaml:"transcription,omitempty" json:"transcription,omitempty"`
+	Enabled                bool                        `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	APIBaseURL             string                      `yaml:"api_base_url,omitempty" json:"api_base_url,omitempty"`     // default "https://api.telegram.org"
+	BotTokenFile           string                      `yaml:"bot_token_file,omitempty" json:"bot_token_file,omitempty"` // default "~/.config/orch/secrets/telegram.token", expands ~/
+	InlineBotToken         string                      `yaml:"bot_token,omitempty" json:"-"`
+	AllowedUserIDs         []int64                     `yaml:"allowed_user_ids,omitempty" json:"allowed_user_ids,omitempty"` // fail-closed!
+	PollTimeoutSec         int                         `yaml:"poll_timeout_sec,omitempty" json:"poll_timeout_sec,omitempty"` // default 25
+	NotifyApprovals        *bool                       `yaml:"notify_approvals,omitempty" json:"notify_approvals,omitempty"`
+	ApprovalNotifyDelaySec *int                        `yaml:"approval_notify_delay_sec,omitempty" json:"approval_notify_delay_sec,omitempty"` // default 8 (0 = immediate)
+	NotifyCompletions      *bool                       `yaml:"notify_completions,omitempty" json:"notify_completions,omitempty"`
+	WakeRemoteControl      bool                        `yaml:"wake_remote_control,omitempty" json:"wake_remote_control,omitempty"`
+	DefaultRoute           TelegramRouteConfig         `yaml:"default_route,omitempty" json:"default_route,omitempty"`
+	PhotoRoute             TelegramRouteConfig         `yaml:"photo_route,omitempty" json:"photo_route,omitempty"`
+	Transcription          TelegramTranscriptionConfig `yaml:"transcription,omitempty" json:"transcription,omitempty"`
 }
 
 const (
-	defaultTelegramAPIBaseURL      = "https://api.telegram.org"
-	defaultTelegramBotTokenFile    = "~/.config/orch/secrets/telegram.token"
-	defaultTelegramPhotoStagingDir = "~/.local/share/orch/telegram-inbox"
-	defaultTelegramPollTimeoutSec  = 25
-	defaultTelegramTranscribeURL   = "https://api.groq.com/openai/v1"
-	defaultTelegramTranscribeModel = "whisper-large-v3-turbo"
+	defaultTelegramAPIBaseURL             = "https://api.telegram.org"
+	defaultTelegramBotTokenFile           = "~/.config/orch/secrets/telegram.token"
+	defaultTelegramPhotoStagingDir        = "~/.local/share/orch/telegram-inbox"
+	defaultTelegramPollTimeoutSec         = 25
+	defaultTelegramApprovalNotifyDelaySec = 8
+	defaultTelegramTranscribeURL          = "https://api.groq.com/openai/v1"
+	defaultTelegramTranscribeModel        = "whisper-large-v3-turbo"
 )
 
 // DefaultTelegramConfig returns the disabled-by-default Telegram bridge config.
@@ -615,6 +621,18 @@ func (c TelegramConfig) ShouldNotifyApprovals() bool {
 		return true
 	}
 	return *c.NotifyApprovals
+}
+
+// ApprovalNotifyDelay returns the grace window before pushing an awaiting_approval
+// notification to Telegram (default 8s; 0 sends immediately).
+func (c TelegramConfig) ApprovalNotifyDelay() time.Duration {
+	if c.ApprovalNotifyDelaySec == nil {
+		return time.Duration(defaultTelegramApprovalNotifyDelaySec) * time.Second
+	}
+	if *c.ApprovalNotifyDelaySec <= 0 {
+		return 0
+	}
+	return time.Duration(*c.ApprovalNotifyDelaySec) * time.Second
 }
 
 // ShouldNotifyCompletions reports whether terminal task outcome notifications are enabled globally.
@@ -698,6 +716,11 @@ func (c TelegramConfig) Normalized() (TelegramConfig, error) {
 
 	if out.NotifyApprovals == nil {
 		out.NotifyApprovals = boolPtr(true)
+	}
+	if out.ApprovalNotifyDelaySec == nil {
+		out.ApprovalNotifyDelaySec = intPtr(defaultTelegramApprovalNotifyDelaySec)
+	} else if *out.ApprovalNotifyDelaySec < 0 {
+		return out, fmt.Errorf("invalid telegram.approval_notify_delay_sec %d: must be >= 0", *out.ApprovalNotifyDelaySec)
 	}
 	if out.NotifyCompletions == nil {
 		out.NotifyCompletions = boolPtr(true)

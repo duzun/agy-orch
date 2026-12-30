@@ -221,3 +221,42 @@ func TestMCPTaskSubmitPropagatesCoordinatorChainHeaders(t *testing.T) {
 		t.Fatalf("expected coordinator chain headers forwarded, got chain=%q depth=%q", gotChain, gotDepth)
 	}
 }
+
+func TestMCPTaskSubmitAutoApproveSchemaAndForwarding(t *testing.T) {
+	const token = "mcp-auto-approve-token"
+	var gotBody map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/tasks" && r.Method == http.MethodPost {
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"task":{"task_id":"tsk_auto_1","status":"queued"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	t.Setenv(config.EnvWorkerIsolated, "")
+	bridge := NewBridge(ts.URL, token, "node-a")
+
+	// 1. tools/list exposes auto_approve and approval_reason on orch_task_submit.
+	listResp := bridge.HandleRequest(rpcRequest{JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/list"})
+	if listResp == nil || listResp.Error != nil {
+		t.Fatalf("tools/list failed: %+v", listResp)
+	}
+	raw, _ := json.Marshal(listResp.Result)
+	if !strings.Contains(string(raw), `"auto_approve"`) || !strings.Contains(string(raw), `"approval_reason"`) {
+		t.Fatalf("expected auto_approve and approval_reason in tools/list schema: %s", string(raw))
+	}
+
+	// 2. tools/call forwards auto_approve and approval_reason to POST /v1/tasks.
+	var out bytes.Buffer
+	req := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"orch_task_submit","arguments":{"capability":"project.implement","auto_approve":true,"approval_reason":"user approved plan","context":{"workspace":"/tmp","prompt":"do it"}}}}` + "\n"
+	if err := bridge.ServeStdio(strings.NewReader(req), &out); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	if gotBody["auto_approve"] != true || gotBody["approval_reason"] != "user approved plan" {
+		t.Fatalf("expected auto_approve and approval_reason forwarded, got %+v", gotBody)
+	}
+}

@@ -35,6 +35,7 @@ const (
 	maxPhotoBytes            = 15 * 1024 * 1024
 	maxBotAPIRespBytes       = 4 << 20
 	botAPICallTimeout        = 30 * time.Second
+	maxTrackedApprovalMsgs   = 256
 )
 
 // Snapshot exposes non-secret operational health for /v1/health.
@@ -85,9 +86,26 @@ func WithLogger(l *log.Logger) Option {
 	}
 }
 
+// WithApprovalNotifyDelay overrides the grace window before pushing an
+// awaiting_approval card to Telegram (0 disables the delay and pushes immediately).
+func WithApprovalNotifyDelay(d time.Duration) Option {
+	return func(b *Bridge) {
+		if d < 0 {
+			d = 0
+		}
+		b.approvalNotifyDelay = d
+	}
+}
+
 type taskOrigin struct {
 	ChatID    int64
 	MessageID int64
+}
+
+type sentApprovalMsg struct {
+	ChatID    int64
+	MessageID int64
+	PlainText string
 }
 
 // Bridge connects Telegram Bot API long-polling and store event notifications
@@ -102,20 +120,26 @@ type Bridge struct {
 	logger       *log.Logger
 	allowedUsers map[int64]bool
 
-	tokenPollInterval time.Duration
-	errorBackoff      time.Duration
-	idemSeq           atomic.Uint64
+	tokenPollInterval   time.Duration
+	errorBackoff        time.Duration
+	approvalNotifyDelay time.Duration
+	idemSeq             atomic.Uint64
 
 	stateMu     sync.RWMutex
 	state       string
 	botUsername string
 
-	trackMu              sync.Mutex
-	notifiedApprovals    map[string]struct{}
-	notifiedTerminals    map[string]struct{}
-	suppressApprovalIdem map[string]struct{}
-	originsByTaskID      map[string]taskOrigin
-	originsByIdemKey     map[string]taskOrigin
+	trackMu                sync.Mutex
+	notifiedApprovals      map[string]struct{}
+	notifiedTerminals      map[string]struct{}
+	pendingApprovalTimers  map[string]context.CancelFunc
+	approvalMsgs           map[string][]sentApprovalMsg
+	approvalMsgsOrder      []string
+	resolvedApprovals      map[string]string
+	resolvedApprovalsOrder []string
+	callbackHandling       map[string]struct{}
+	originsByTaskID        map[string]taskOrigin
+	originsByIdemKey       map[string]taskOrigin
 
 	runWg sync.WaitGroup
 }
@@ -163,22 +187,26 @@ func NewBridge(
 		},
 	}
 	b := &Bridge{
-		cfg:                  cfg,
-		nodeID:               strings.TrimSpace(nodeID),
-		apiHandler:           apiHandler,
-		localToken:           localToken,
-		store:                store,
-		httpClient:           &http.Client{Transport: transport},
-		logger:               log.Default(),
-		allowedUsers:         allowed,
-		tokenPollInterval:    defaultTokenPollInterval,
-		errorBackoff:         defaultErrorBackoff,
-		state:                StateWaitingForToken,
-		notifiedApprovals:    make(map[string]struct{}),
-		notifiedTerminals:    make(map[string]struct{}),
-		suppressApprovalIdem: make(map[string]struct{}),
-		originsByTaskID:      make(map[string]taskOrigin),
-		originsByIdemKey:     make(map[string]taskOrigin),
+		cfg:                   cfg,
+		nodeID:                strings.TrimSpace(nodeID),
+		apiHandler:            apiHandler,
+		localToken:            localToken,
+		store:                 store,
+		httpClient:            &http.Client{Transport: transport},
+		logger:                log.Default(),
+		allowedUsers:          allowed,
+		tokenPollInterval:     defaultTokenPollInterval,
+		errorBackoff:          defaultErrorBackoff,
+		approvalNotifyDelay:   cfg.ApprovalNotifyDelay(),
+		state:                 StateWaitingForToken,
+		notifiedApprovals:     make(map[string]struct{}),
+		notifiedTerminals:     make(map[string]struct{}),
+		pendingApprovalTimers: make(map[string]context.CancelFunc),
+		approvalMsgs:          make(map[string][]sentApprovalMsg),
+		resolvedApprovals:     make(map[string]string),
+		callbackHandling:      make(map[string]struct{}),
+		originsByTaskID:       make(map[string]taskOrigin),
+		originsByIdemKey:      make(map[string]taskOrigin),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -561,6 +589,19 @@ func (b *Bridge) sendHTMLWithFallback(
 	plainFallback string,
 	markup *tgInlineKeyboardMarkup,
 ) error {
+	_, err := b.sendHTMLWithFallbackID(ctx, token, chatID, replyToMsgID, htmlText, plainFallback, markup)
+	return err
+}
+
+func (b *Bridge) sendHTMLWithFallbackID(
+	ctx context.Context,
+	token string,
+	chatID int64,
+	replyToMsgID int64,
+	htmlText string,
+	plainFallback string,
+	markup *tgInlineKeyboardMarkup,
+) (int64, error) {
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     htmlText,
@@ -573,9 +614,10 @@ func (b *Bridge) sendHTMLWithFallback(
 	if markup != nil {
 		payload["reply_markup"] = markup
 	}
-	err := b.callBotAPI(ctx, token, "sendMessage", payload, nil, botAPICallTimeout)
+	var sent tgMessage
+	err := b.callBotAPI(ctx, token, "sendMessage", payload, &sent, botAPICallTimeout)
 	if err == nil {
-		return nil
+		return sent.MessageID, nil
 	}
 	var apiErr *botAPIError
 	if plainFallback != "" && errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
@@ -590,9 +632,13 @@ func (b *Bridge) sendHTMLWithFallback(
 		if markup != nil {
 			fb["reply_markup"] = markup
 		}
-		return b.callBotAPI(ctx, token, "sendMessage", fb, nil, botAPICallTimeout)
+		var sentFB tgMessage
+		if fbErr := b.callBotAPI(ctx, token, "sendMessage", fb, &sentFB, botAPICallTimeout); fbErr != nil {
+			return 0, fbErr
+		}
+		return sentFB.MessageID, nil
 	}
-	return err
+	return 0, err
 }
 
 func (b *Bridge) sendPlain(ctx context.Context, token string, chatID, replyToMsgID int64, text string) error {
@@ -750,12 +796,9 @@ func (b *Bridge) nextIdempotencyKey(chatID, msgID int64) string {
 	return fmt.Sprintf("tg-%d-%d-%d", chatID, msgID, seq)
 }
 
-func (b *Bridge) preTrackSubmission(idemKey string, chatID, msgID int64, suppressApproval bool) {
+func (b *Bridge) preTrackSubmission(idemKey string, chatID, msgID int64) {
 	b.trackMu.Lock()
 	b.originsByIdemKey[idemKey] = taskOrigin{ChatID: chatID, MessageID: msgID}
-	if suppressApproval {
-		b.suppressApprovalIdem[idemKey] = struct{}{}
-	}
 	b.trackMu.Unlock()
 }
 
@@ -764,7 +807,6 @@ func (b *Bridge) finishSubmissionTracking(idemKey, taskID string, chatID, msgID 
 	if taskID != "" {
 		b.originsByTaskID[taskID] = taskOrigin{ChatID: chatID, MessageID: msgID}
 	}
-	delete(b.suppressApprovalIdem, idemKey)
 	b.trackMu.Unlock()
 }
 
@@ -791,16 +833,94 @@ func (b *Bridge) markApprovalNotified(task state.Task) bool {
 	}
 	b.trackMu.Lock()
 	defer b.trackMu.Unlock()
-	if task.IdempotencyKey != "" {
-		if _, suppressed := b.suppressApprovalIdem[task.IdempotencyKey]; suppressed {
-			return false
-		}
-	}
 	if _, seen := b.notifiedApprovals[task.TaskID]; seen {
 		return false
 	}
 	b.notifiedApprovals[task.TaskID] = struct{}{}
 	return true
+}
+
+func (b *Bridge) recordApprovalMsg(taskID string, msg sentApprovalMsg) (alreadyResolvedBadge string, resolved bool) {
+	if strings.TrimSpace(taskID) == "" || msg.MessageID <= 0 {
+		return "", false
+	}
+	b.trackMu.Lock()
+	defer b.trackMu.Unlock()
+	if badge, ok := b.resolvedApprovals[taskID]; ok {
+		return badge, true
+	}
+	if _, exists := b.approvalMsgs[taskID]; !exists {
+		b.approvalMsgsOrder = append(b.approvalMsgsOrder, taskID)
+		for len(b.approvalMsgsOrder) > maxTrackedApprovalMsgs {
+			oldest := b.approvalMsgsOrder[0]
+			b.approvalMsgsOrder = b.approvalMsgsOrder[1:]
+			delete(b.approvalMsgs, oldest)
+		}
+	}
+	b.approvalMsgs[taskID] = append(b.approvalMsgs[taskID], msg)
+	return "", false
+}
+
+func (b *Bridge) recordApprovalResolvedLocked(taskID, badge string) {
+	if _, exists := b.resolvedApprovals[taskID]; !exists {
+		b.resolvedApprovalsOrder = append(b.resolvedApprovalsOrder, taskID)
+		for len(b.resolvedApprovalsOrder) > maxTrackedApprovalMsgs {
+			oldest := b.resolvedApprovalsOrder[0]
+			b.resolvedApprovalsOrder = b.resolvedApprovalsOrder[1:]
+			delete(b.resolvedApprovals, oldest)
+		}
+	}
+	b.resolvedApprovals[taskID] = badge
+}
+
+func (b *Bridge) cancelPendingApprovalTimer(taskID string) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	b.trackMu.Lock()
+	cancel, ok := b.pendingApprovalTimers[taskID]
+	if ok {
+		delete(b.pendingApprovalTimers, taskID)
+	}
+	b.trackMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+}
+
+func (b *Bridge) dismissApprovalCards(ctx context.Context, token, taskID, badge string, skipChatID, skipMsgID int64, fromExternalEvent bool) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	b.cancelPendingApprovalTimer(taskID)
+
+	b.trackMu.Lock()
+	if fromExternalEvent {
+		if _, inCallback := b.callbackHandling[taskID]; inCallback {
+			b.trackMu.Unlock()
+			return
+		}
+	}
+	msgs := b.approvalMsgs[taskID]
+	delete(b.approvalMsgs, taskID)
+	if _, already := b.resolvedApprovals[taskID]; !already && strings.TrimSpace(badge) != "" {
+		b.recordApprovalResolvedLocked(taskID, badge)
+	}
+	b.trackMu.Unlock()
+
+	for _, m := range msgs {
+		if ctx.Err() != nil {
+			return
+		}
+		if skipChatID != 0 && skipMsgID != 0 && m.ChatID == skipChatID && m.MessageID == skipMsgID {
+			continue
+		}
+		base := strings.TrimSpace(m.PlainText)
+		if base == "" {
+			base = "Task " + taskID
+		}
+		b.editCallbackMessage(ctx, token, m.ChatID, m.MessageID, base+"\n\n"+badge)
+	}
 }
 
 func (b *Bridge) markTerminalNotified(taskID string) bool {
@@ -858,6 +978,9 @@ func (b *Bridge) pushInitialPendingApprovals(ctx context.Context, token string) 
 }
 
 func (b *Bridge) runStoreSubscriber(ctx context.Context, token string, subCh <-chan state.StreamNotification) {
+	var timerWg sync.WaitGroup
+	defer timerWg.Wait()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -866,18 +989,78 @@ func (b *Bridge) runStoreSubscriber(ctx context.Context, token string, subCh <-c
 			if !ok {
 				return
 			}
-			if n.Kind != "task_updated" || strings.TrimSpace(n.TaskID) == "" {
+			taskID := strings.TrimSpace(n.TaskID)
+			if taskID == "" {
 				continue
 			}
-			st := strings.ToLower(strings.TrimSpace(n.Status))
-			switch {
-			case st == "awaiting_approval":
-				b.handleAwaitingApprovalEvent(ctx, token, n.TaskID)
-			case isTerminalStatus(st):
-				b.handleTerminalTaskEvent(ctx, token, n.TaskID)
+			switch n.Kind {
+			case "task_event":
+				if n.Event == nil {
+					continue
+				}
+				switch strings.ToLower(strings.TrimSpace(n.Event.EventType)) {
+				case "approval_granted":
+					b.dismissApprovalCards(ctx, token, taskID, "✅ Approved externally", 0, 0, true)
+				case "approval_denied":
+					b.dismissApprovalCards(ctx, token, taskID, "❌ Denied externally", 0, 0, true)
+				}
+			case "task_updated":
+				st := strings.ToLower(strings.TrimSpace(n.Status))
+				switch {
+				case st == "awaiting_approval":
+					b.scheduleAwaitingApproval(ctx, token, taskID, &timerWg)
+				case st != "":
+					b.dismissApprovalCards(ctx, token, taskID, fmt.Sprintf("ℹ️ Resolved (%s)", st), 0, 0, true)
+					if isTerminalStatus(st) {
+						b.handleTerminalTaskEvent(ctx, token, taskID)
+					}
+				}
 			}
 		}
 	}
+}
+
+func (b *Bridge) scheduleAwaitingApproval(ctx context.Context, token, taskID string, wg *sync.WaitGroup) {
+	if !b.cfg.ShouldNotifyApprovals() {
+		return
+	}
+	delay := b.approvalNotifyDelay
+	if delay <= 0 {
+		b.handleAwaitingApprovalEvent(ctx, token, taskID)
+		return
+	}
+
+	b.trackMu.Lock()
+	if _, alreadyPending := b.pendingApprovalTimers[taskID]; alreadyPending {
+		b.trackMu.Unlock()
+		return
+	}
+	if _, alreadyNotified := b.notifiedApprovals[taskID]; alreadyNotified {
+		b.trackMu.Unlock()
+		return
+	}
+	if _, alreadyResolved := b.resolvedApprovals[taskID]; alreadyResolved {
+		b.trackMu.Unlock()
+		return
+	}
+	timerCtx, cancel := context.WithCancel(ctx)
+	b.pendingApprovalTimers[taskID] = cancel
+	b.trackMu.Unlock()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			b.trackMu.Lock()
+			delete(b.pendingApprovalTimers, taskID)
+			b.trackMu.Unlock()
+			cancel()
+		}()
+		if !sleepWithContext(timerCtx, delay) {
+			return
+		}
+		b.handleAwaitingApprovalEvent(ctx, token, taskID)
+	}()
 }
 
 func (b *Bridge) handleAwaitingApprovalEvent(ctx context.Context, token, taskID string) {
@@ -910,8 +1093,21 @@ func (b *Bridge) notifyTaskAwaitingApproval(ctx context.Context, token string, t
 		if ctx.Err() != nil {
 			return
 		}
-		if err := b.sendHTMLWithFallback(ctx, token, uid, 0, htmlMsg, plainMsg, markup); err != nil && ctx.Err() == nil {
-			b.logf("telegram: approval push failed for task %s: %v", task.TaskID, redactError(err, token))
+		msgID, err := b.sendHTMLWithFallbackID(ctx, token, uid, 0, htmlMsg, plainMsg, markup)
+		if err != nil {
+			if ctx.Err() == nil {
+				b.logf("telegram: approval push failed for task %s: %v", task.TaskID, redactError(err, token))
+			}
+			continue
+		}
+		if msgID > 0 {
+			if badge, alreadyResolved := b.recordApprovalMsg(task.TaskID, sentApprovalMsg{
+				ChatID:    uid,
+				MessageID: msgID,
+				PlainText: plainMsg,
+			}); alreadyResolved {
+				b.editCallbackMessage(ctx, token, uid, msgID, plainMsg+"\n\n"+badge)
+			}
 		}
 	}
 }
@@ -1049,6 +1245,15 @@ func (b *Bridge) handleCallbackQuery(ctx context.Context, token string, cb *tgCa
 		return
 	}
 
+	b.trackMu.Lock()
+	b.callbackHandling[taskID] = struct{}{}
+	b.trackMu.Unlock()
+	defer func() {
+		b.trackMu.Lock()
+		delete(b.callbackHandling, taskID)
+		b.trackMu.Unlock()
+	}()
+
 	code, raw, err := b.callOrch(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/approve", map[string]any{
 		"decision": decision,
 		"reason":   "via telegram",
@@ -1057,12 +1262,18 @@ func (b *Bridge) handleCallbackQuery(ctx context.Context, token string, cb *tgCa
 		b.answerCallbackQuery(ctx, token, cb.ID, "Error: "+err.Error())
 		return
 	}
+	var skipChat, skipMsg int64
+	if cb.Message != nil {
+		skipChat = cb.Message.Chat.ID
+		skipMsg = cb.Message.MessageID
+	}
 	if code >= 400 {
 		errMsg := extractOrchError(code, raw)
 		b.answerCallbackQuery(ctx, token, cb.ID, errMsg)
 		if cb.Message != nil && code == http.StatusConflict {
 			base := strings.TrimSpace(cb.Message.Text)
 			b.editCallbackMessage(ctx, token, cb.Message.Chat.ID, cb.Message.MessageID, base+"\n\nℹ️ "+errMsg)
+			b.dismissApprovalCards(ctx, token, taskID, "ℹ️ "+errMsg, skipChat, skipMsg, false)
 		}
 		return
 	}
@@ -1075,6 +1286,7 @@ func (b *Bridge) handleCallbackQuery(ctx context.Context, token string, cb *tgCa
 		}
 		b.editCallbackMessage(ctx, token, cb.Message.Chat.ID, cb.Message.MessageID, base+"\n\n"+badge)
 	}
+	b.dismissApprovalCards(ctx, token, taskID, badge, skipChat, skipMsg, false)
 }
 
 func (b *Bridge) handleMessage(ctx context.Context, token string, msg *tgMessage) {
@@ -1677,17 +1889,25 @@ func (b *Bridge) submitRouteTask(
 	}
 
 	idemKey := b.nextIdempotencyKey(chatID, msgID)
-	b.preTrackSubmission(idemKey, chatID, msgID, route.AutoApprove)
+	b.preTrackSubmission(idemKey, chatID, msgID)
 
-	var submitResp struct {
-		Task state.Task `json:"task"`
-	}
-	code, raw, err := b.callOrch(ctx, http.MethodPost, "/v1/tasks", map[string]any{
+	reqPayload := map[string]any{
 		"capability":      route.Capability,
 		"description":     TruncateRunes(prompt, 240),
 		"idempotency_key": idemKey,
 		"context":         ctxMap,
-	}, &submitResp)
+	}
+	if route.AutoApprove {
+		reqPayload["auto_approve"] = true
+		if strings.TrimSpace(autoApproveReason) != "" {
+			reqPayload["approval_reason"] = strings.TrimSpace(autoApproveReason)
+		}
+	}
+
+	var submitResp struct {
+		Task state.Task `json:"task"`
+	}
+	code, raw, err := b.callOrch(ctx, http.MethodPost, "/v1/tasks", reqPayload, &submitResp)
 	if err != nil {
 		b.finishSubmissionTracking(idemKey, "", chatID, msgID)
 		return "", err
@@ -1698,21 +1918,6 @@ func (b *Bridge) submitRouteTask(
 	}
 
 	taskID := submitResp.Task.TaskID
-	if route.AutoApprove && strings.EqualFold(submitResp.Task.Status, "awaiting_approval") && taskID != "" {
-		aCode, aRaw, aErr := b.callOrch(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/approve", map[string]any{
-			"decision": "approved",
-			"reason":   autoApproveReason,
-		}, nil)
-		b.finishSubmissionTracking(idemKey, taskID, chatID, msgID)
-		if aErr != nil {
-			return taskID, fmt.Errorf("queued %s, but auto-approve failed: %w", taskID, aErr)
-		}
-		if aCode >= 400 {
-			return taskID, fmt.Errorf("queued %s, but auto-approve failed: %s", taskID, extractOrchError(aCode, aRaw))
-		}
-		return taskID, nil
-	}
-
 	b.finishSubmissionTracking(idemKey, taskID, chatID, msgID)
 	return taskID, nil
 }
